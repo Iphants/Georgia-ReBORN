@@ -179,6 +179,7 @@ class LibImages {
 
 				this.checkCache();
 				this.format(image, libSet.artId, ['default', 'crop', 'circular'][this.style.image], this.im.w, this.im.w, libSet.albumArtLabelType == 3, 'display', ix, key);
+				this.trimOldest();
 				if (this.style.rootComposite && ix < this.rootNo) this.rootDebounce();
 			}
 
@@ -216,6 +217,7 @@ class LibImages {
 			if (image) {
 				this.checkCache();
 				this.format(image, libSet.artId, ['default', 'crop', 'circular'][this.style.image], this.im.w, this.im.w, libSet.albumArtLabelType == 3, 'displayPreload', ix, key);
+				this.trimOldest();
 			}
 			if (this.style.rootComposite && ix < this.rootNo) this.rootDebounce();
 		} catch (e) {
@@ -1273,9 +1275,10 @@ class LibImages {
 		}
 
 		const upBegin = this.start == 0 ? libSet.rootNode ? 1 : 0 : this.start - 1;
-		const upEnd = libSet.rootNode ? 1 : 0;
+		const extra = this.columns * lib.panel.rows * 2; // * Same range as getImages(), not the whole library
+		const upEnd = Math.max(libSet.rootNode ? 1 : 0, this.start - extra);
 		const downBegin = this.end != 0 ? Math.min(this.end + 1 + this.columns, lib.pop.tree.length) : this.end;
-		const downEnd = lib.pop.tree.length;
+		const downEnd = Math.min(this.end + extra, lib.pop.tree.length);
 
 		const doPreload = () => {
 			clearInterval(this.timer.preLoad);
@@ -1444,6 +1447,20 @@ class LibImages {
 
 	trimCache(key) {
 		delete this.cache[key];
+	}
+
+	/**
+	 * Frees the covers that have not been drawn for the longest time, so RAM does not grow with the size of the library.
+	 * Keeps everything getImages() loads around the visible rows; the disk cache reloads the rest when scrolled back.
+	 */
+	trimOldest() {
+		const limit = this.columns * (lib.panel.rows * 7 + 3);
+		const rootKey = lib.pop.tree.length ? lib.pop.tree[0].key : null;
+		const loaded = Object.keys(this.cache).filter(key => key !== rootKey && this.cache[key].img && this.cache[key].img !== 'called');
+		if (loaded.length <= limit) return;
+
+		loaded.sort((a, b) => (this.cache[a].accessed || 0) - (this.cache[b].accessed || 0));
+		for (const key of loaded.slice(0, loaded.length - limit)) this.trimCache(key);
 	}
 }
 

@@ -342,7 +342,7 @@ class Details {
 		}
 
 		// * GDI+ path
-		const discArtImg = this.discArtArray[this.discArtRotationIndex] || this.discArtRotation;
+		const discArtImg = this.getDiscArtFrame() || this.discArtRotation;
 
 		if (!grSet.filterAlbumArt && grm.ui.discArtImageDisplayed || !discArtImg) {
 			return;
@@ -2096,6 +2096,30 @@ class Details {
 		grm.ui.hasArtwork = true;
 	}
 
+	// * GDI+ only: stores a quarter of the spin, turning those frames by 90 degrees gives the rest
+	get discArtFrameCount() {
+		const count = grSet.spinDiscArtImageCount;
+		return count % 4 === 0 ? count / 4 : count;
+	}
+
+	addDiscArtFrame(combinedImg, index) {
+		const degrees = 360 / grSet.spinDiscArtImageCount * index;
+		const img = RotateImage(combinedImg, this.discArtSize.w, this.discArtSize.h, degrees, grm.artCache.discArtImgMaxRes);
+		this.discArtArray[index] = { img, turns: 0 };
+	}
+
+	getDiscArtFrame() {
+		const frame = this.discArtArray[this.discArtRotationIndex % this.discArtFrameCount];
+		if (!frame || !frame.img) return null;
+
+		const turns = Math.floor(this.discArtRotationIndex / this.discArtFrameCount) % 4;
+		while (frame.turns !== turns) {
+			frame.img.RotateFlip(1); // * 90 degrees clockwise, in place
+			frame.turns = (frame.turns + 1) % 4;
+		}
+		return frame.img;
+	}
+
 	/**
 	 * Sets up async precomputation of disc art frames, prioritized from current index.
 	 * @param {GdiBitmap} combinedImg - The base image to rotate.
@@ -2105,7 +2129,7 @@ class Details {
 	setDiscArtPrecomputation(combinedImg, currentAlbumId, rotationDegreeIncrement) {
 		let batchCount = 0;
 		let frameTimeAvg = 0;
-		let precomputeIndex = (this.discArtRotationIndex + 1) % grSet.spinDiscArtImageCount;
+		let precomputeIndex = (this.discArtRotationIndex + 1) % this.discArtFrameCount;
 		let precomputeTimer = null;
 		let performanceTierCurrent = 'medium';
 
@@ -2133,12 +2157,12 @@ class Details {
 			while (computedInBatch < tier.batchSize && !this.discArtArray[precomputeIndex]) {
 				const rotationDegrees = rotationDegreeIncrement * precomputeIndex;
 				const frameStart = Date.now();
-				this.discArtArray[precomputeIndex] = RotateImage(combinedImg, this.discArtSize.w, this.discArtSize.h, rotationDegrees, grm.artCache.discArtImgMaxRes);
+				this.addDiscArtFrame(combinedImg, precomputeIndex);
 				const frameTime = Date.now() - frameStart;
 				updatePerformanceTier(frameTime); // Update per-frame for quicker response
 				grm.debug.debugLog(`Disc art => Precomputed discArtImg: ${precomputeIndex} (${this.discArtSize.w}x${this.discArtSize.h}) with rotation: ${rotationDegrees} degrees`);
 				computedInBatch++;
-				precomputeIndex = (precomputeIndex + 1) % grSet.spinDiscArtImageCount;
+				precomputeIndex = (precomputeIndex + 1) % this.discArtFrameCount;
 			}
 
 			batchCount++;
@@ -2231,34 +2255,9 @@ class Details {
 		this.discArtRotationTimer = setInterval(() => {
 			const intendedIndex = (this.discArtRotationIndex + 1) % grSet.spinDiscArtImageCount;
 
-			let displayIndex = intendedIndex;
-			if (!this.discArtArray[intendedIndex]) {
-				// Nearest available: prioritize smallest angular distance, alternating fwd/bwd
-				const count = grSet.spinDiscArtImageCount;
-				let nearestFound = false;
-				for (let dist = 0; dist < count; dist++) {
-					const fwd = (intendedIndex + dist) % count;
-					if (this.discArtArray[fwd]) {
-						displayIndex = fwd;
-						nearestFound = true;
-						break;
-					}
-
-					const bwd = (intendedIndex - dist + count) % count;
-					if (this.discArtArray[bwd]) {
-						displayIndex = bwd;
-						nearestFound = true;
-						break;
-					}
-				}
-				if (!nearestFound) displayIndex = 0; // Ultimate fallback
-
-				grm.debug.debugLog(`Disc art => Frame ${intendedIndex} not ready, displaying nearest ${displayIndex}`);
-
-				// Emergency compute intended (sync for immediacy, but only one frame)
-				const rotationDegrees = rotationDegreeIncrement * intendedIndex;
-				this.discArtArray[intendedIndex] = RotateImage(combinedImg, this.discArtSize.w, this.discArtSize.h, rotationDegrees, grm.artCache.discArtImgMaxRes);
-				grm.debug.debugLog(`Disc art => Emergency computed discArtImg: ${intendedIndex} (${this.discArtSize.w}x${this.discArtSize.h}) with rotation: ${rotationDegrees} degrees`);
+			const frameIndex = intendedIndex % this.discArtFrameCount;
+			if (!this.discArtArray[frameIndex]) {
+				this.addDiscArtFrame(combinedImg, frameIndex);
 			}
 
 			this.discArtRotationIndex = intendedIndex; // Advance intended for next tick
