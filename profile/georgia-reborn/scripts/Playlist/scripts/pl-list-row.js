@@ -89,6 +89,48 @@ class PlaylistRow extends BaseListItem {
 		this.initialize_rating();
 	}
 
+	// * STATIC METHODS * //
+	// #region STATIC METHODS
+	/**
+	 * Gets a cached pre-rendered rounded pill bitmap for osu!-style rows so GDI+ does not
+	 * rasterize ~20 anti-aliased FillRoundRect paths on the CPU every scroll frame.
+	 * @param {number} w - Pill width.
+	 * @param {number} h - Pill height.
+	 * @param {number} r - Corner radius.
+	 * @param {number} bg - Fill color (ARGB).
+	 * @param {number} borderColor - Border color (ARGB), or 0 for none.
+	 * @returns {?GdiBitmap} The cached pill image (padded by 1px on each side for clean AA edges).
+	 * @static
+	 */
+	static get_osu_pill(w, h, r, bg, borderColor) {
+		const iw = Math.round(w);
+		const ih = Math.round(h);
+		if (iw < 2 || ih < 2) return null;
+		if (!this._osuPillCache) this._osuPillCache = new Map();
+		const key = `${iw}|${ih}|${r}|${bg}|${borderColor}`;
+		let pill = this._osuPillCache.get(key);
+		if (!pill) {
+			pill = gdi.CreateImage(iw + 2, ih + 2);
+			const g = pill.GetGraphics();
+			g.SetSmoothingMode(SmoothingMode.AntiAlias);
+			g.FillRoundRect(1, 1, iw, ih, r, r, bg);
+			if (borderColor) g.DrawRoundRect(1, 1, iw, ih, r, r, 1, borderColor);
+			pill.ReleaseGraphics(g);
+			this._osuPillCache.set(key, pill);
+			while (this._osuPillCache.size > 8) this._osuPillCache.delete(this._osuPillCache.keys().next().value);
+		}
+		return pill;
+	}
+
+	/**
+	 * Clears cached osu! row pill bitmaps (e.g. on resize).
+	 * @static
+	 */
+	static clear_osu_pills() {
+		if (this._osuPillCache) this._osuPillCache.clear();
+	}
+	// #endregion
+
 	// * PUBLIC METHODS * //
 	// #region PUBLIC METHODS
 	/**
@@ -96,13 +138,68 @@ class PlaylistRow extends BaseListItem {
 	 * @param {GdiGraphics} gr - The GDI graphics object.
 	 */
 	draw(gr) {
+		if (!grm.ui.isCoverBgOsu()) {
+			this.draw_row(gr);
+			return;
+		}
+		// * osu!-style: each track is a capsule, indented under its album card and running past the window edge
+		const indent = SCALE(64);
+		const ox = this.x;
+		const ow = this.w;
+		const cx = this.x + indent;
+		const solid = grSet.styleCoverBgOsuCards === 'solid';
+		const cy = this.y + SCALE(solid ? 2 : 3);
+		const ch = this.h - SCALE(solid ? 4 : 6);
+		const cw = grm.ui.ww + SCALE(40) - cx;
+		const r = Math.max(1, Math.floor(ch / 2) - 1);
+		// * 'glass' (default): see-through theme veil. 'solid': dense backing picked from the text color.
+		const veil = solid ? grm.colorStyles.veilForText(pl.col.row_title_normal, pl.col.bg) : pl.col.bg;
+		const lv = (a) => Clamp(Math.round(a * (grSet.styleCoverBgOsuRowLevel || 100) / 100), 0, 255);
+		const isSelected = this.is_selected();
+		let bg = RGBtoRGBA(veil, lv(solid ? 205 : 150));
+		if (this.is_playing && pl.col.row_nowplaying_bg !== null) {
+			const np = pl.col.row_nowplaying_bg;
+			bg = RGBtoRGBA(!solid || grm.colorStyles.hasTextContrast(pl.col.row_title_playing, np) ? np : grm.colorStyles.veilForText(pl.col.row_title_playing, np), lv(solid ? 240 : 235));
+		}
+		else if (isSelected) bg = RGBtoRGBA(veil, lv(solid ? 238 : 215));
+		else if (this.is_hovered) bg = RGBtoRGBA(veil, lv(solid ? 225 : 190));
+		if (ch > 2 && cw > 2) {
+			const borderColor = isSelected && !this.is_playing ? pl.col.row_selection_frame : 0;
+			const pill = PlaylistRow.get_osu_pill(cw, ch, r, bg, borderColor);
+			if (pill) {
+				gr.DrawImage(pill, Math.round(cx) - 1, Math.round(cy) - 1, pill.Width, pill.Height, 0, 0, pill.Width, pill.Height);
+			}
+			else {
+				gr.SetSmoothingMode(SmoothingMode.AntiAlias);
+				gr.FillRoundRect(cx, cy, cw, ch, r, r, bg);
+				if (borderColor) gr.DrawRoundRect(cx, cy, cw, ch, r, r, 1, borderColor);
+			}
+		}
+		this.x = cx + SCALE(6);
+		this.w = ow - indent - SCALE(6);
+		try {
+			this.draw_row(gr, isSelected);
+		}
+		finally {
+			this.x = ox;
+			this.w = ow;
+		}
+	}
+
+	/**
+	 * Draws the row contents (the original Georgia-ReBORN row drawing).
+	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 * @param {boolean} [isSelected] - Precomputed selection state for this row.
+	 */
+	draw_row(gr, isSelected = this.is_selected()) {
+		const osu = grm.ui.isCoverBgOsu();
 		if (grSet.panelWidthAuto && !plSet.show_header) {
 			this.x = pl.playlist.x;
 		}
 
 		gr.SetSmoothingMode(SmoothingMode.None);
 
-		if (this.is_odd && plSet.show_row_stripes) {
+		if (!osu && this.is_odd && plSet.show_row_stripes) {
 			gr.FillSolidRect(this.x, this.y, this.w, this.h, grSet.playlistBgImg ? RGBtoRGBA(pl.col.row_stripes_bg, grSet.playlistBgRowOpacity) : pl.col.row_stripes_bg);
 		}
 
@@ -111,7 +208,7 @@ class PlaylistRow extends BaseListItem {
 		let title_artist_color = pl.col.row_title_selected;
 		const scrollbar = plSet.show_scrollbar && pl.playlist.is_scrollbar_available;
 
-		if (this.is_selected()) {
+		if (isSelected) {
 			this.title_color = pl.col.row_title_selected;
 			title_font = pl.font.title_selected;
 			title_artist_color = pl.col.row_title_normal;
@@ -125,7 +222,7 @@ class PlaylistRow extends BaseListItem {
 			// if (grSet.theme.startsWith('custom')) {
 			// 	gr.FillSolidRect(this.x, this.y, this.w, this.h, pl.col.row_selection_bg);
 			// }
-			if (!this.is_playing) { // Do not draw selection on now playing to prevent 1px overlapping
+			if (!this.is_playing && !osu) { // Do not draw selection on now playing to prevent 1px overlapping
 				gr.DrawRect(this.x, this.is_playing ? this.y - 1 : this.y, scrollbar ? this.w - HD_4K(13, 25) : this.w, this.h, 1, pl.col.row_selection_frame);
 				// Hide DrawRect 1px gaps when all songs are completely selected
 				gr.DrawRect(this.x, this.is_playing ? this.y - 1 : this.y, SCALE(7), this.h, 1, pl.col.row_sideMarker);
@@ -140,8 +237,8 @@ class PlaylistRow extends BaseListItem {
 			title_font = pl.font.title_playing;
 
 			const bg_color = grSet.playlistBgImg ? RGBtoRGBA(pl.col.row_nowplaying_bg, grSet.playlistBgRowOpacity) : pl.col.row_nowplaying_bg;
-			if (!grSet.styleBlend && !grSet.playlistBgImg || grSet.playlistBgImg && !grSet.playlistBgRowNowPlaying) gr.FillSolidRect(this.x, this.y, scrollbar ? this.w - SCALE(12) : this.w, this.h, bg_color); // Correct bg alpha for nowplaying
-			gr.FillSolidRect(this.x, this.y, scrollbar ? this.w - SCALE(12) : this.w, this.h, bg_color);
+			if (!osu && (!grSet.styleBlend && !grSet.playlistBgImg || grSet.playlistBgImg && !grSet.playlistBgRowNowPlaying)) gr.FillSolidRect(this.x, this.y, scrollbar ? this.w - SCALE(12) : this.w, this.h, bg_color); // Correct bg alpha for nowplaying
+			!osu && gr.FillSolidRect(this.x, this.y, scrollbar ? this.w - SCALE(12) : this.w, this.h, bg_color);
 			if (ColorDistance(bg_color, title_artist_color) < 195) {
 				title_artist_color = this.title_color;
 			}
@@ -154,7 +251,7 @@ class PlaylistRow extends BaseListItem {
 			// 	this.title_color = RGB(240, 240, 240);
 			// 	title_artist_color = RGB(220, 220, 220);
 			// }
-			if (grSet.theme === 'white' && (grSet.styleBlackAndWhite || grSet.styleBlackAndWhite2) || !['white', 'black', 'cream'].includes(grSet.theme)) {
+			if (!osu && (grSet.theme === 'white' && (grSet.styleBlackAndWhite || grSet.styleBlackAndWhite2) || !['white', 'black', 'cream'].includes(grSet.theme))) {
 				gr.FillSolidRect(this.x, this.y, SCALE(8), this.h, pl.col.row_sideMarker);
 			}
 		}
@@ -169,16 +266,12 @@ class PlaylistRow extends BaseListItem {
 
 		////////////////////////////////////////////////////////////
 
-		const is_radio = Regex.WebStreaming.test(this.metadb.RawPath);
+		const is_radio = this._is_radio !== undefined ? this._is_radio : (this._is_radio = Regex.WebStreaming.test(this.metadb.RawPath));
 
 		const right_spacing = SCALE(20);
 		let cur_x = this.x + right_spacing;
 		let right_pad = SCALE(20);
 		const testRect = false; // For debug
-
-		if ($('$ifgreater(%totaldiscs%,1,true,false)', this.metadb) !== 'false') {
-			cur_x += SCALE(0);
-		}
 
 		// * LENGTH
 		{
@@ -186,14 +279,14 @@ class PlaylistRow extends BaseListItem {
 			if (this.length_text == null) {
 				this.length_text = $('[%length%]', this.metadb);
 			}
-			this.length_text =
+			const display_length =
 				this.is_playing && grSet.playlistPlaybackTimeDisplay === 'remaining' ? $('[-%playback_time_remaining%]') :
 				this.is_playing && grSet.playlistPlaybackTimeDisplay === 'percent' ? PlaybackTimePercentage() :
-				$('[%length%]', this.metadb);
+				this.length_text;
 
-			if (this.length_text) {
+			if (display_length) {
 				const length_x = this.x + this.w - length_w - right_pad;
-				gr.DrawString(this.length_text, title_font, this.title_color, length_x, this.y, length_w, this.h, Stringformat.H_Align_Far | Stringformat.V_Align_Center);
+				gr.DrawString(display_length, title_font, this.title_color, length_x, this.y, length_w, this.h, Stringformat.H_Align_Far | Stringformat.V_Align_Center);
 				testRect && gr.DrawRect(length_x, this.y - 1, length_w, this.h, 1, RGBA(155, 155, 255, 250));
 
 				// * Refresh playlist time display every second if it is not default
@@ -205,8 +298,13 @@ class PlaylistRow extends BaseListItem {
 					}, 1000);
 				}
 			}
+			if (this._length_w_text !== display_length || this._length_w_font !== title_font) {
+				this._length_w_text = display_length;
+				this._length_w_font = title_font;
+				this._length_w_val = Math.ceil(gr.MeasureString(display_length, title_font, 0, 0, 0, 0).Width + 10);
+			}
 			// We always want that padding
-			right_pad += Math.max(length_w, Math.ceil(gr.MeasureString(this.length_text, title_font, 0, 0, 0, 0).Width + 10));
+			right_pad += Math.max(length_w, this._length_w_val);
 		}
 
 		// * RATING
@@ -264,10 +362,15 @@ class PlaylistRow extends BaseListItem {
 			}
 
 			if (this.count_text) {
-				const count_w = Math.ceil(
-					/** @type {!number} */
-					gr.MeasureString(this.count_text, pl.font.playcount, 0, 0, 0, 0).Width
-				);
+				if (this._count_w_text !== this.count_text || this._count_w_font !== pl.font.playcount) {
+					this._count_w_text = this.count_text;
+					this._count_w_font = pl.font.playcount;
+					this._count_w_val = Math.ceil(
+						/** @type {!number} */
+						gr.MeasureString(this.count_text, pl.font.playcount, 0, 0, 0, 0).Width
+					);
+				}
+				const count_w = this._count_w_val;
 				const count_x = this.x + this.w - count_w - right_pad;
 
 				gr.DrawString(this.count_text, pl.font.playcount, this.title_color, count_x, this.y, count_w, this.h, Stringformat.Align_Center);
@@ -281,8 +384,9 @@ class PlaylistRow extends BaseListItem {
 		if (this.title_text == null) {
 			const margin = !grSet.showPlaylistTrackNumbers && !grSet.showPlaylistIndexNumbers ? this.is_playing ? '      ' : '' : ' ';
 			const indexNumbers = this.idx < 9 ? `0${this.idx + 1}. ` : `${this.idx + 1}. `;
-			const trackNumbers = grSet.showPlaylistIndexNumbers ? indexNumbers : `$if2(%tracknumber%,$pad_right(${this.idx_in_header + 1},2,0)). `;
-			const trackNumbersVinyl = grSet.showPlaylistIndexNumbers ? indexNumbers : `$if2(${grTF.vinyl_track},00. )`;
+			const cleanTrackNum = `$if(%tracknumber%,$ifgreater($strchr(%tracknumber%,/),0,$num($left(%tracknumber%,$sub($strchr(%tracknumber%,/),1)),2),%tracknumber%),)`;
+			const trackNumbers = grSet.showPlaylistIndexNumbers ? indexNumbers : `$if2(${cleanTrackNum},$pad_right(${this.idx_in_header + 1},2,0)). `;
+			const trackNumbersVinyl = grSet.showPlaylistIndexNumbers ? indexNumbers : `$if2(${grTF.vinyl_track.replace(/%tracknumber%/g, cleanTrackNum)},00. )`;
 			const trackNumberQuery = this.is_playing ? (plSet.show_header ? '      ' : (grSet.showVinylNums ? trackNumbersVinyl : trackNumbers)) : (grSet.showVinylNums ? trackNumbersVinyl : trackNumbers);
 			const showTrackNumber = grSet.showPlaylistTrackNumbers || grSet.showPlaylistIndexNumbers ? trackNumberQuery : '';
 			const customTitle = grCfg.settings.playlistCustomTitle;
@@ -313,7 +417,11 @@ class PlaylistRow extends BaseListItem {
 
 			// * Set widths for rowTooltip
 			this.title_w = this.w - right_pad - SCALE(44);
-			this.title_text_w = gr.MeasureString(this.title_text, title_font, 0, 0, 0, 0).Width;
+			if (this._title_w_text !== this.title_text || this._title_w_font !== title_font) {
+				this._title_w_text = this.title_text;
+				this._title_w_font = title_font;
+				this.title_text_w = gr.MeasureString(this.title_text, title_font, 0, 0, 0, 0).Width;
+			}
 
 			cur_x += this.title_text_w;
 		}
@@ -337,10 +445,12 @@ class PlaylistRow extends BaseListItem {
 			if (grSet.showDifferentArtist) {
 				DrawString(gr, this.title_artist_text, title_artist_font, this.title_color, title_artist_x, this.y, title_artist_w, this.h, title_artist_text_format);
 			}
-			cur_x += Math.ceil(
-				/** @type {!number} */
-				gr.MeasureString(this.title_artist_text, title_artist_font, 0, 0, title_artist_w, this.h, title_artist_text_format).Width
-			);
+			if (plSet.show_queue_position && this.queue_indexes != null) {
+				cur_x += Math.ceil(
+					/** @type {!number} */
+					gr.MeasureString(this.title_artist_text, title_artist_font, 0, 0, title_artist_w, this.h, title_artist_text_format).Width
+				);
+			}
 		}
 
 		// * QUEUE
@@ -461,6 +571,9 @@ class PlaylistRow extends BaseListItem {
 		this.title_artist_text = undefined;
 		this.count_text = undefined;
 		this.length_text = undefined;
+		this._title_w_text = undefined;
+		this._count_w_text = undefined;
+		this._length_w_text = undefined;
 	}
 
 	/**
@@ -468,6 +581,7 @@ class PlaylistRow extends BaseListItem {
 	 */
 	clear_title_text() {
 		this.title_text = null;
+		this._title_w_text = undefined;
 	}
 
 	/**

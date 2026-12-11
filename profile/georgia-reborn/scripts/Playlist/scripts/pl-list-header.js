@@ -301,9 +301,26 @@ class PlaylistHeader extends PlaylistBaseHeader {
 	 */
 	static get img_cache() {
 		if (!this._imgCache) {
-			this._imgCache = new PlaylistImageCache(200);
+			this._imgCache = new PlaylistImageCache(80); // Bounded RAM cache; disk cache reloads misses in <1 ms
 		}
 		return this._imgCache;
+	}
+
+	/**
+	 * Tracks headers currently retaining `this.art` so scrolling through a large playlist
+	 * does not pin hundreds of offscreen thumbnail bitmaps forever outside `img_cache`.
+	 * @param {PlaylistHeader} header - The header that owns a thumbnail bitmap.
+	 * @static
+	 */
+	static touch_header_art(header) {
+		if (!this._liveHeaderArt) this._liveHeaderArt = new Set();
+		this._liveHeaderArt.delete(header);
+		this._liveHeaderArt.add(header);
+		while (this._liveHeaderArt.size > 80) {
+			const oldest = this._liveHeaderArt.values().next().value;
+			this._liveHeaderArt.delete(oldest);
+			if (!oldest.osu_img) oldest.art = undefined;
+		}
 	}
 
 	/**
@@ -316,6 +333,137 @@ class PlaylistHeader extends PlaylistBaseHeader {
 			this._groupingHandler = new PlaylistGroupingHandler();
 		}
 		return this._groupingHandler;
+	}
+
+	/**
+	 * Gets the cache of sharp osu!-style card backgrounds (full-resolution cover cropped to the card), most recent last.
+	 * @returns {Map<string, ?GdiBitmap>} The cache.
+	 * @static
+	 */
+	static get osu_bg_cache() {
+		if (!this._osuBgCache) this._osuBgCache = new Map();
+		return this._osuBgCache;
+	}
+
+	/**
+	 * Gets the headers that currently hold a rendered card, least recently drawn first (see touch_osu_card()).
+	 * @returns {Set<PlaylistHeader>} The headers.
+	 * @static
+	 */
+	static get osu_live_cards() {
+		if (!this._osuLiveCards) this._osuLiveCards = new Set();
+		return this._osuLiveCards;
+	}
+
+	/**
+	 * Marks this header's rendered card as recently drawn and frees the cards of headers that have not been drawn
+	 * for a while (scrolled away), so RAM does not grow with every album scrolled past.
+	 * @param {PlaylistHeader} header - The header that was drawn.
+	 * @static
+	 */
+	static touch_osu_card(header) {
+		const live = PlaylistHeader.osu_live_cards;
+		live.delete(header);
+		live.add(header);
+		while (live.size > 12) {
+			const oldest = live.values().next().value;
+			live.delete(oldest);
+			oldest.osu_img = null;
+			oldest.osu_key = null;
+		}
+	}
+
+	/**
+	 * Releases all cached rendered osu! header cards (and optionally masks/backgrounds on resize)
+	 * so old playlist headers or old-resolution bitmaps are never kept pinned in memory.
+	 * @param {boolean} [clearSizeCaches] - Also clear width/height-dependent masks and cropped bands.
+	 * @static
+	 */
+	static clear_osu_cards(clearSizeCaches = false) {
+		if (this._osuLiveCards) {
+			for (const header of this._osuLiveCards) {
+				header.osu_img = null;
+				header.osu_key = null;
+			}
+			this._osuLiveCards.clear();
+		}
+		if (clearSizeCaches) {
+			if (this._osuMaskCache) this._osuMaskCache.clear();
+			if (this._osuBgCache) this._osuBgCache.clear();
+			if (this._osuBgQueue && this._osuBgQueue.length) {
+				if (this._osuBgPending) {
+					for (const item of this._osuBgQueue) this._osuBgPending.delete(item.key);
+				}
+				this._osuBgQueue.length = 0;
+			}
+			if (this._liveHeaderArt) {
+				for (const header of this._liveHeaderArt) header.art = undefined;
+				this._liveHeaderArt.clear();
+			}
+		}
+	}
+
+	/**
+	 * Gets a cached rounded-corner mask for osu! cards of size (w, h, r), avoiding a full-card
+	 * mask allocation and anti-aliased FillRoundRect rasterization on every card build.
+	 * @param {number} w - Mask width.
+	 * @param {number} h - Mask height.
+	 * @param {number} r - Corner radius.
+	 * @returns {GdiBitmap} The mask image.
+	 * @static
+	 */
+	static get_osu_mask(w, h, r) {
+		if (!this._osuMaskCache) this._osuMaskCache = new Map();
+		const key = `${w}|${h}|${r}`;
+		let mask = this._osuMaskCache.get(key);
+		if (!mask) {
+			mask = gdi.CreateImage(w, h);
+			const mg = mask.GetGraphics();
+			mg.FillSolidRect(0, 0, w, h, 0xffffffff);
+			mg.SetSmoothingMode(SmoothingMode.AntiAlias);
+			mg.FillRoundRect(0, 0, w - 1, h - 1, r, r, 0xff000000);
+			mask.ReleaseGraphics(mg);
+			this._osuMaskCache.set(key, mask);
+			while (this._osuMaskCache.size > 6) this._osuMaskCache.delete(this._osuMaskCache.keys().next().value);
+		}
+		return mask;
+	}
+
+	/**
+	 * Schedules loading sharp osu! card backgrounds for visible headers once scrolling settles,
+	 * so fast scrolling is never stuttered by decoding full-resolution covers for skipped albums.
+	 * @static
+	 */
+	static schedule_osu_bg_flush() {
+		if (this._osuBgFlushTimer) clearTimeout(this._osuBgFlushTimer);
+		this._osuBgFlushTimer = setTimeout(() => {
+			this._osuBgFlushTimer = null;
+			const sb = pl.playlist && pl.playlist.scrollbar;
+			if (sb && sb.isScrolling()) {
+				PlaylistHeader.schedule_osu_bg_flush();
+				return;
+			}
+			const items = pl.playlist && pl.playlist.items_to_draw;
+			if (!items) return;
+			const padY = SCALE(6);
+			for (const item of items) {
+				if (!(item instanceof PlaylistHeader)) continue;
+				const cardH = item.h - padY * 2;
+				if (cardH >= 2 && item.get_osu_card_bg_state(cardH) === 'pending') {
+					item.get_osu_card_bg(cardH);
+				}
+			}
+		}, 115);
+	}
+
+	/**
+	 * Gets the set of card backgrounds currently loading.
+	 * @returns {Set<string>} The pending keys.
+	 * @static
+	 */
+	static get osu_bg_pending() {
+		if (!this._osuBgPending) this._osuBgPending = new Set();
+		return this._osuBgPending;
 	}
 
 	/**
@@ -424,10 +572,365 @@ class PlaylistHeader extends PlaylistBaseHeader {
 		if (plSet.use_compact_header) {
 			this.draw_compact_header(gr);
 		}
+		else if (grm.ui.isCoverBgOsu()) {
+			this.draw_osu_header(gr, top, bottom);
+		}
 		else {
 			this.draw_normal_header(gr, top, bottom);
 		}
 		// drawProfiler.Print();
+	}
+
+	/**
+	 * Draws the playlist header as an osu!-style capsule card: the album cover fills the card behind a soft veil,
+	 * a thumbnail sits on the left, and the now playing card juts out to the left with a cover-colored border.
+	 * The card is rendered into a cached image per state, so scrolling and repaints only blit it.
+	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 * @param {number} top - The y-coordinate of the top edge of the header area.
+	 * @param {number} bottom - The y-coordinate of the bottom edge of the header.
+	 */
+	draw_osu_header(gr, top, bottom) {
+		const playing = this.is_playing();
+		const selected = this.has_selected_items();
+		const indent = playing ? 0 : selected ? SCALE(20) : SCALE(44);
+		const padY = SCALE(6);
+		const cardX = this.x + indent;
+		const cardY = this.y + padY;
+		const cardH = this.h - padY * 2;
+		const cardW = Math.max(1, grm.ui.ww + SCALE(40) - cardX); // * Runs past the window edge like osu!
+		if (cardH < 2) return;
+
+		if (plSet.show_album_art && !this.is_art_loaded()) {
+			const cached_art = PlaylistHeader.img_cache.get_image_for_meta(this.metadb) ||
+				PlaylistThumbDiskCache.loadSync(this.metadb, this.art_max_size);
+			if (cached_art) this.assign_art(cached_art);
+		}
+
+		const bgState = this.get_osu_card_bg_state(cardH);
+		const accent = playing && grm.button && grm.button._getCoverAccentColor ? grm.button._getCoverAccentColor() : ''; // * Its border color
+		const key = [bgState, accent, grSet.styleCoverBgOsuCards, grSet.styleCoverBgOsuCardLevel, cardW, cardH, playing, selected, this.art ? this.art.Width : String(this.art), pl.col.bg, pl.col.header_artist_normal, this.w].join('|');
+		if (key !== this.osu_key || !this.osu_img) {
+			this.osu_img = this.create_osu_card(cardW, cardH, cardX, playing);
+			this.osu_key = key;
+		}
+		else if (bgState === 'pending') {
+			this.get_osu_card_bg(cardH);
+		}
+		if (!this.osu_img) return;
+		PlaylistHeader.touch_osu_card(this);
+
+		let dy = cardY;
+		let dh = cardH;
+		let sy = 0;
+		if (dy < top) { sy = top - dy; dh -= sy; dy = top; }
+		if (dy + dh > bottom) dh = bottom - dy;
+		if (dh <= 0) return;
+		gr.DrawImage(this.osu_img, cardX, dy, cardW, dh, 0, sy, cardW, dh);
+	}
+
+	/**
+	 * Gets the cache key of this album's sharp card background and the width it is rendered at.
+	 * @param {number} h - The card height.
+	 * @returns {{maxW: number, key: string}} The width and key.
+	 */
+	get_osu_card_bg_key(h) {
+		const maxW = Math.max(1, Math.round(grm.ui.ww + SCALE(40) - this.x));
+		if (this._osuAlbumKeyMetadb !== this.metadb) {
+			this._osuAlbumKeyMetadb = this.metadb;
+			this._osuAlbumKey = PlaylistHeader.get_album_key(this.metadb);
+			this._osuCropKey = OsuCrop.keyFor(this.metadb);
+		}
+		const rawPos = (this._osuCropKey && OsuCrop.load()[this._osuCropKey]) || grSet.styleCoverBgOsuCrop || 'auto';
+		const cropPos = rawPos === 'auto' || OsuCrop.positions[rawPos] !== undefined ? rawPos : 'auto';
+		return { maxW, key: `${this._osuAlbumKey}|${maxW}|${h}|${cropPos}` };
+	}
+
+	/**
+	 * Gets the state of this album's sharp card background: 'sharp', 'none' (no cover) or 'pending'.
+	 * Part of the card cache key, so every card object (the playlist recreates them) picks up the sharp version once it loads.
+	 * @param {number} h - The card height.
+	 * @returns {string} The state.
+	 */
+	get_osu_card_bg_state(h) {
+		if (!this.metadb || h < 1) return 'none';
+		const { key } = this.get_osu_card_bg_key(h);
+		const cache = PlaylistHeader.osu_bg_cache;
+		if (!cache.has(key)) return 'pending';
+		return cache.get(key) ? 'sharp' : 'none';
+	}
+
+	/**
+	 * Shows how long building a card background took (face scan, crop, resize, save; without loading the cover)
+	 * in the debug performance overlay.
+	 * @param {number} ms - The time in ms.
+	 * @static
+	 */
+	static show_osu_card_timing(ms) {
+		if (!grCfg.settings.showDebugPerformanceOverlay) return;
+		const { faces, crop } = OsuCrop.timing;
+		this._osuCardCount = (this._osuCardCount || 0) + 1;
+		this._osuCardMax = Math.max(this._osuCardMax || 0, ms);
+		grm.debug.setOverlayTiming('osu -> playlist card', `${ms} ms (faces ${faces}, crop ${crop}), max ${this._osuCardMax} ms of ${this._osuCardCount}`);
+		const area = grm.ui.albumArtSize;
+		if (area) window.RepaintRect(area.x, area.y, area.w, area.h);
+	}
+
+	/**
+	 * Runs queued full-resolution cover decodes for osu! card backgrounds with strict concurrency (max 2),
+	 * preventing simultaneous 16-36 MB embedded art decodes from spiking SpiderMonkey memory.
+	 * @static
+	 */
+	static _pump_osu_bg_queue() {
+		if (!this._osuBgQueue) this._osuBgQueue = [];
+		if (!this._osuBgInFlight) this._osuBgInFlight = 0;
+		const MAX_CONCURRENT = 2;
+		while (this._osuBgInFlight < MAX_CONCURRENT && this._osuBgQueue.length > 0) {
+			const entry = this._osuBgQueue.shift();
+			this._osuBgInFlight++;
+			entry.run(() => {
+				this._osuBgInFlight = Math.max(0, this._osuBgInFlight - 1);
+				PlaylistHeader._pump_osu_bg_queue();
+			});
+		}
+	}
+
+	/**
+	 * Gets the sharp card background for this album, loading the tiny cropped band from disk cache first
+	 * and falling back to a concurrency-limited full-cover decode (which is then saved to disk).
+	 * @param {number} h - The card height.
+	 * @returns {?GdiBitmap} The background (as wide as the widest card), or null while loading / when there is no cover.
+	 */
+	get_osu_card_bg(h) {
+		if (!this.metadb || h < 1) return null;
+		const { maxW, key } = this.get_osu_card_bg_key(h);
+		const cache = PlaylistHeader.osu_bg_cache;
+		if (cache.has(key)) {
+			const img = cache.get(key);
+			cache.delete(key); // * Keep most recently used last
+			cache.set(key, img);
+			return img;
+		}
+		const pending = PlaylistHeader.osu_bg_pending;
+		if (pending.has(key)) return null;
+		const sb = pl.playlist && pl.playlist.scrollbar;
+		if (sb && sb.isScrolling()) {
+			PlaylistHeader.schedule_osu_bg_flush();
+			return null;
+		}
+		pending.add(key);
+
+		const metadb = this.metadb;
+		const diskPath = PlaylistThumbDiskCache.osuBandPathFor(key);
+		const finishBand = (band) => {
+			cache.set(key, band);
+			while (cache.size > 14) cache.delete(cache.keys().next().value);
+			pending.delete(key);
+			this.osu_img = null;
+			// * Card objects may have been recreated meanwhile: repaint the whole list (throttled) so the current ones rebuild
+			if (pl.playlist && pl.playlist.repaint) pl.playlist.repaint();
+			else window.Repaint();
+		};
+
+		const decodeFullCover = () => {
+			if (!PlaylistHeader._osuBgQueue) PlaylistHeader._osuBgQueue = [];
+			PlaylistHeader._osuBgQueue.push({
+				key,
+				run: (releaseSlot) => {
+					utils.GetAlbumArtAsyncV2(window.ID, metadb, AlbumArtId.Front).then((res) => {
+						const src = res && res.image;
+						let band = null;
+						if (src) {
+							const timeStart = Date.now();
+							OsuCrop.resetTiming();
+							const scale = Math.max(maxW / src.Width, h / src.Height);
+							const sw = maxW / scale;
+							const sh = h / scale;
+							band = gdi.CreateImage(maxW, h);
+							const bg = band.GetGraphics();
+							bg.SetInterpolationMode(InterpolationMode.HighQualityBicubic);
+							bg.DrawImage(src, -1, -1, maxW + 2, h + 2, (src.Width - sw) / 2, OsuCrop.startY(metadb, src, sh), sw, sh);
+							band.ReleaseGraphics(bg);
+							if (diskPath) PlaylistThumbDiskCache.save(band, diskPath);
+							PlaylistHeader.show_osu_card_timing(Date.now() - timeStart);
+						}
+						if (src && typeof src.Dispose === 'function') src.Dispose();
+						try { if (res) res.image = null; } catch (e) { /* read-only result: GC frees it */ } // * Drop the full-size cover; only the cropped band is kept
+						finishBand(band);
+					}).catch(() => {
+						finishBand(null);
+					}).finally(releaseSlot);
+				}
+			});
+			PlaylistHeader._pump_osu_bg_queue();
+		};
+
+		if (diskPath && IsFile(diskPath)) {
+			gdi.LoadImageAsyncV2(window.ID, diskPath)
+				.then((img) => {
+					if (img && img.Width === maxW && img.Height === h) {
+						finishBand(img);
+					} else {
+						if (img && typeof img.Dispose === 'function') img.Dispose();
+						decodeFullCover();
+					}
+				})
+				.catch(decodeFullCover);
+		} else {
+			decodeFullCover();
+		}
+		return null;
+	}
+
+	/**
+	 * Renders the osu!-style header card.
+	 * @param {number} w - The card width.
+	 * @param {number} h - The card height.
+	 * @param {number} cardX - The card's x-coordinate, used to keep text inside the visible panel.
+	 * @param {boolean} playing - Whether this group holds the now playing track.
+	 * @returns {GdiBitmap|null} The card image.
+	 */
+	create_osu_card(w, h, cardX, playing) {
+		try {
+			const art = this.art;
+			const r = Math.min(SCALE(18), Math.floor(h / 2) - 1);
+			const img = gdi.CreateImage(w, h);
+			const g = img.GetGraphics();
+			g.SetSmoothingMode(SmoothingMode.AntiAlias);
+			g.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+			g.FillSolidRect(0, 0, w, h, pl.col.bg);
+
+			// * Cover fills the card. Sharp: the full-resolution cover, loaded in the background and cached per album.
+			// * Until it arrives the small thumbnail is shown softly blurred (zooming it would look blocky).
+			const sharp = this.get_osu_card_bg(h);
+			if (sharp) {
+				const sx = Math.max(0, sharp.Width - w); // * Right-aligned crop: indented cards slide over the same picture
+				g.DrawImage(sharp, 0, 0, w, h, sx, 0, Math.min(w, sharp.Width), sharp.Height);
+			}
+			else if (art) {
+				const scale = Math.max(w / art.Width, h / art.Height);
+				const sw = w / scale;
+				const sh = h / scale;
+				const bw = Math.max(1, Math.round(w / 6));
+				const bh = Math.max(1, Math.round(h / 6));
+				const soft = gdi.CreateImage(bw, bh);
+				const sg = soft.GetGraphics();
+				sg.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+				sg.DrawImage(art, -1, -1, bw + 2, bh + 2, (art.Width - sw) / 2, (art.Height - sh) * 0.35, sw, sh);
+				soft.ReleaseGraphics(sg);
+				soft.StackBlur(2);
+				g.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+				g.DrawImage(soft, -SCALE(4), -SCALE(4), w + SCALE(8), h + SCALE(8), 0, 0, bw, bh);
+				if (typeof soft.Dispose === 'function') soft.Dispose();
+			}
+			const lv = (a) => Clamp(Math.round(a * (grSet.styleCoverBgOsuCardLevel || 100) / 100), 0, 255);
+			// * textVeil always contrasts with the header text; the rest of the card keeps the chosen style (see-through = theme bg)
+			const textVeil = grm.colorStyles.veilForText(pl.col.header_artist_normal, pl.col.bg);
+			const veil = grSet.styleCoverBgOsuCards === 'solid' ? textVeil : pl.col.bg;
+
+			// * Layout first: the backing follows the text, so it must be measured before anything is drawn
+			const pad = SCALE(12);
+			const ts = h - pad * 2;
+			const textX = art ? pad + ts + SCALE(22) : SCALE(26);
+
+			const is_radio = Regex.WebStreaming.test(this.metadb.RawPath);
+			const titleQ = this.grouping_handler.get_title_query();
+			const subQ = this.grouping_handler.get_sub_title_query();
+			let artist = titleQ ? $(grSet.headerFlipRows ? subQ : titleQ, this.metadb) : '';
+			if (!artist && is_radio) artist = 'Radio Stream';
+			const album = subQ ? $(grSet.headerFlipRows ? titleQ : subQ, this.metadb) : '';
+			const genre = is_radio ? '' : $('[%genre%]', this.metadb).replace(Regex.CommaSpace, ` ${Unicode.Bullet} `);
+			const info = plSet.show_group_info ? `${genre}${this.getGroupInfoString(is_radio, !!genre)}` : '';
+			const dateRaw = this.grouping_handler.show_date() ? $(grSet.showPlaylistFullDate ? grTF.date : grTF.year, this.metadb) : '';
+			const date = dateRaw === '0000' ? '' : dateRaw;
+
+			const fmt = Stringformat.Trim_Ellipsis_Char | Stringformat.No_Wrap;
+			const measureW = (text, font) => text ? Math.ceil(g.MeasureString(text, font, 0, 0, 100000, 10000).Width) : 0;
+			const lineH = (font) => Math.ceil(g.MeasureString('Ag', font, 0, 0, 10000, 10000).Height);
+			const fArtist = playing ? pl.font.artist_playing || pl.font.artist_normal : pl.font.artist_normal;
+			const aH = lineH(fArtist);
+			const bH = album ? lineH(pl.font.album) : 0;
+			const iH = info ? lineH(pl.font.info) : 0;
+			const gap = SCALE(2);
+			const blockH = aH + (bH ? gap + bH : 0) + (iH ? gap + iH : 0);
+
+			const visibleRight = this.x + this.w - cardX - SCALE(24);
+			const datePadX = SCALE(12);
+			const dateW = date ? measureW(date, pl.font.date) + SCALE(4) : 0;
+			const datePillW = date ? dateW + datePadX * 2 : 0;
+			const textW = Math.max(1, visibleRight - textX);
+			const artistW = Math.max(1, textW - (date ? datePillW + SCALE(16) : 0));
+			const usedW = Math.min(textW, Math.max(
+				Math.min(artistW, measureW(artist, fArtist)),
+				measureW(album, pl.font.album),
+				measureW(info, pl.font.info)
+			));
+
+			// * Backing: light over the whole card so the cover stays visible, dense under the text, fading out after it
+			const strong = lv(playing ? 220 : 232);
+			const light = lv(playing ? 70 : 95);
+			g.FillSolidRect(0, 0, w, h, RGBtoRGBA(veil, light));
+			const zoneEnd = Math.min(w, Math.round(textX + usedW + SCALE(24)));
+			const fadeW = Math.round(SCALE(200));
+			// * Fade in 1px columns: FillGradRect left a thin vertical line where it meets the solid part.
+			// * Without anti-aliasing, or GDI+ spreads every column over two pixels.
+			g.SetSmoothingMode(SmoothingMode.None);
+			g.FillSolidRect(0, 0, zoneEnd, h, RGBtoRGBA(textVeil, strong));
+			for (let k = 0; k < fadeW && zoneEnd + k < w; k++) {
+				const a = Math.round(strong * (1 - (k + 0.5) / fadeW));
+				if (a > 0) g.FillSolidRect(zoneEnd + k, 0, 1, h, RGBtoRGBA(textVeil, a));
+			}
+			g.SetSmoothingMode(SmoothingMode.AntiAlias);
+
+			// * Thumbnail
+			if (art) {
+				const s = Math.min(art.Width, art.Height);
+				g.DrawImage(art, pad, pad, ts, ts, (art.Width - s) / 2, (art.Height - s) / 2, s, s);
+			}
+
+			// * Text (no shadow: the contrast comes from the backing)
+			g.SetTextRenderingHint(TextRenderingHint.AntiAliasGridFit);
+			const text = (str, font, color, x, ty, tw, th) => {
+				if (str) g.DrawString(str, font, color, x, ty, tw, th, fmt);
+			};
+
+			let y = Math.round((h - blockH) / 2);
+			text(artist, fArtist, pl.col.header_artist_normal, textX, y, artistW, aH);
+			if (date) {
+				// * Year sits on its own small pill at the right
+				const pillX = visibleRight - datePillW + datePadX;
+				const pillH = Math.min(aH, h - pad * 2);
+				const pillR = Math.floor(Math.min(pillH, datePillW) / 2) - 1;
+				if (pillR > 0) g.FillRoundRect(pillX - datePadX, y + (aH - pillH) / 2, datePillW, pillH, pillR, pillR, RGBtoRGBA(textVeil, strong));
+				text(date, pl.font.date, pl.col.header_date_normal, pillX, y, dateW, aH);
+			}
+			y += aH;
+			if (album) {
+				y += gap;
+				text(album, pl.font.album, pl.col.header_album_normal, textX, y, textW, bH);
+				y += bH;
+			}
+			if (info) {
+				y += gap;
+				text(info, pl.font.info, pl.col.header_info_normal, textX, y, textW, iH);
+			}
+
+			// * Now playing: cover-colored border
+			if (playing) {
+				const accent = grm.button && grm.button._getCoverAccentColor ? grm.button._getCoverAccentColor() : pl.col.header_sideMarker;
+				const bw = SCALE(3);
+				g.DrawRoundRect(bw / 2, bw / 2, w - bw, h - bw, r, r, bw, RGBtoRGBA(accent, 235));
+			}
+			img.ReleaseGraphics(g);
+
+			// * Round the corners
+			const mask = PlaylistHeader.get_osu_mask(w, h, r);
+			img.ApplyMask(mask);
+			return img;
+		}
+		catch (e) {
+			console.log('>>> Error => create_osu_card failed!', e);
+			return null;
+		}
 	}
 
 	/**
@@ -517,7 +1020,8 @@ class PlaylistHeader extends PlaylistBaseHeader {
 			// * ART BOX * //
 			if (plSet.show_album_art) {
 				if (!this.is_art_loaded()) {
-					const cached_art = PlaylistHeader.img_cache.get_image_for_meta(this.metadb);
+					const cached_art = PlaylistHeader.img_cache.get_image_for_meta(this.metadb) ||
+						PlaylistThumbDiskCache.loadSync(this.metadb, this.art_max_size);
 					if (cached_art) {
 						this.assign_art(cached_art);
 					}
@@ -751,7 +1255,7 @@ class PlaylistHeader extends PlaylistBaseHeader {
 				const line_x1 = left_pad;
 				const line_x2 = this.w - SCALE(20);
 				const line_y = info_y + info_text_h;
-				if (line_x2 - line_x1 > 0) {
+				if (line_x2 - line_x1 > 0 && !grm.ui.isCoverBgOsu()) {
 					grClip.DrawLine(line_x1, line_y, line_x2, line_y, 1, line_color);
 				}
 			}
@@ -774,7 +1278,7 @@ class PlaylistHeader extends PlaylistBaseHeader {
 				const date_bottom_y = this.h / 3 + date_height - SCALE(6);
 				const line_y = !plSet.show_group_info || !album_text ? Math.round(this.h / 2) : Math.max(album_bottom_y, date_bottom_y);
 
-				if (line_x2 - line_x1 > 0) {
+				if (line_x2 - line_x1 > 0 && !grm.ui.isCoverBgOsu()) {
 					grClip.DrawLine(line_x1, line_y, line_x2, line_y, 1, line_color);
 				}
 			}
@@ -1332,6 +1836,7 @@ class PlaylistHeader extends PlaylistBaseHeader {
 		}
 
 		PlaylistHeader.img_cache.add_image_for_meta(this.art, this.metadb);
+		if (this.art) PlaylistHeader.touch_header_art(this);
 	}
 
 	/**
@@ -1347,6 +1852,8 @@ class PlaylistHeader extends PlaylistBaseHeader {
 	 */
 	clearCachedHeaderImg() {
 		this.header_image = null;
+		this.clipImg = null;
+		this._osuAlbumKeyMetadb = null;
 	}
 
 	/**
@@ -1387,6 +1894,7 @@ class PlaylistHeader extends PlaylistBaseHeader {
 	 * @returns {boolean} True or false.
 	 */
 	on_mouse_lbtn_down(x, y, m) {
+		if (grm.ui.isCoverBgOsu()) return false; // * osu cards draw no hyperlinks
 		for (const link of this.hyperlinks_list) {
 			if (link.trace(x - this.x, y)) {
 				link.click();
@@ -1404,6 +1912,7 @@ class PlaylistHeader extends PlaylistBaseHeader {
 	 * @returns {boolean} True or false.
 	 */
 	on_mouse_move(x, y, m) {
+		if (grm.ui.isCoverBgOsu()) return false; // * osu cards draw no hyperlinks
 		let is_hovering = false;
 		let handled = false;
 		let needs_redraw = false;
@@ -1550,17 +2059,45 @@ class PlaylistDiscHeader extends PlaylistBaseHeader {
 	 * @param {number} bottom - The bottom of the header.
 	 */
 	draw(gr, top, bottom) {
-		gr.SetSmoothingMode(SmoothingMode.None);
-
-		const cur_x = this.x + SCALE(20);
-		const right_pad = SCALE(20);
-
+		const osu = grm.ui.isCoverBgOsu();
 		let title_font = pl.font.title_normal;
 		let title_color = pl.col.row_title_normal;
+		const isSelected = this.is_selected();
 
-		if (this.is_selected()) {
+		if (isSelected) {
 			title_color = pl.col.row_title_selected;
 			title_font = pl.font.title_selected;
+		}
+
+		let cur_x = this.x + SCALE(20);
+		const right_pad = SCALE(20);
+		if (osu) {
+			const indent = SCALE(64);
+			const solid = grSet.styleCoverBgOsuCards === 'solid';
+			const cx = this.x + indent;
+			const cy = this.y + SCALE(solid ? 2 : 3);
+			const ch = this.h - SCALE(solid ? 4 : 6);
+			const cw = grm.ui.ww + SCALE(40) - cx;
+			const r = Math.max(1, Math.floor(ch / 2) - 1);
+			const veil = solid ? grm.colorStyles.veilForText(title_color, pl.col.bg) : pl.col.bg;
+			const lv = (a) => Clamp(Math.round(a * (grSet.styleCoverBgOsuRowLevel || 100) / 100), 0, 255);
+			const bg = RGBtoRGBA(veil, lv(isSelected ? (solid ? 235 : 210) : (solid ? 195 : 140)));
+			if (ch > 2 && cw > 2) {
+				const borderColor = isSelected ? pl.col.row_selection_frame : 0;
+				const pill = PlaylistRow.get_osu_pill(cw, ch, r, bg, borderColor);
+				if (pill) {
+					gr.DrawImage(pill, Math.round(cx) - 1, Math.round(cy) - 1, pill.Width, pill.Height, 0, 0, pill.Width, pill.Height);
+				} else {
+					gr.SetSmoothingMode(SmoothingMode.AntiAlias);
+					gr.FillRoundRect(cx, cy, cw, ch, r, r, bg);
+				}
+			}
+			cur_x = cx + SCALE(18);
+		}
+
+		gr.SetSmoothingMode(SmoothingMode.None);
+
+		if (isSelected && !osu) {
 			gr.FillSolidRect(this.x, this.y, SCALE(8), this.h - 1, pl.col.row_sideMarker);
 		}
 
@@ -1580,7 +2117,9 @@ class PlaylistDiscHeader extends PlaylistBaseHeader {
 
 		if (this.is_collapsed || !this.is_collapsed) {
 			const line_y = Math.round(this.y + this.h / 2) + SCALE(4);
-			gr.DrawLine(HD_4K(cur_x + disc_w - 5, cur_x + disc_w + 5), line_y, HD_4K(this.x + this.w - tracks_w - 10, this.x + this.w - tracks_w - 40), line_y, 1, pl.col.row_disc_subheader_line);
+			const line_x1 = HD_4K(cur_x + disc_w - 5, cur_x + disc_w + 5);
+			const line_x2 = HD_4K(this.x + this.w - tracks_w - 10, this.x + this.w - tracks_w - 40);
+			if (line_x2 > line_x1) gr.DrawLine(line_x1, line_y, line_x2, line_y, 1, pl.col.row_disc_subheader_line);
 		}
 	}
 

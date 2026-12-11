@@ -4755,8 +4755,18 @@ function DrawMultipleLines(gr, availableWidth, left, top, color, text1, fontList
  * @param {number} [flags] - The text string format flags.
  * @returns {GdiGraphics} The drawn text string with replaced Segoe UI Symbol font as fallback when the string contains special symbols.
  */
+const _drawStringSymbolFontCache = new Map();
+
 function DrawString(gr, str, font, color, x, y, w, h, flags) {
-	const fontToUse = Regex.UtilFontNeedsSymbols.test(str) ? gdi.Font('Segoe UI Symbol', font.Size, font.Style) : font;
+	let fontToUse = font;
+	if (Regex.UtilFontNeedsSymbols.test(str)) {
+		const key = `${font.Size}|${font.Style}`;
+		fontToUse = _drawStringSymbolFontCache.get(key);
+		if (!fontToUse) {
+			fontToUse = gdi.Font('Segoe UI Symbol', font.Size, font.Style);
+			_drawStringSymbolFontCache.set(key, fontToUse);
+		}
+	}
 	return gr.DrawString(str, fontToUse, color, x, y, w, h, flags);
 }
 

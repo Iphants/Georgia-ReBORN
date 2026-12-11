@@ -181,6 +181,8 @@ class MainUI {
 
 		// * IMAGES * //
 		// #region IMAGES
+		/** @public @type {number} Goes up every time `albumArt` gets another image. */
+		this.albumArtRev = 0;
 		/** @public @type {GdiBitmap} The big album art image displayed on the left side. */
 		this.albumArt = null;
 		/** @private @type {GdiBitmap} The copy of the original album art image, used for cropping. */
@@ -336,6 +338,28 @@ class MainUI {
 		 */
 		this.initBrowseMode = Debounce(this.initBrowseMode.bind(this), 0);
 		// #endregion
+
+		// * GDI+ SCENE CACHE * //
+		/** @private @type {?{img: ?GdiBitmap, valid: boolean, dirtyTime: number, paintTime: number}} The cached window content, GDI+ only, see initGdiScene(). */
+		this.gdiScene = null;
+		if (!D2D) this.initGdiScene();
+	}
+
+	/**
+	 * The big album art image displayed on the left side.
+	 * Every new image raises `albumArtRev`. On a new track the file path changes first and the image arrives later,
+	 * so anything made from the cover must check this number instead of the path.
+	 * @public
+	 * @type {GdiBitmap}
+	 */
+	get albumArt() {
+		return this._albumArt;
+	}
+
+	set albumArt(image) {
+		if (image === this._albumArt) return;
+		this._albumArt = image;
+		this.albumArtRev++;
 	}
 
 	// * MAIN - PUBLIC METHODS - DRAW * //
@@ -343,8 +367,9 @@ class MainUI {
 	/**
 	 * Draws all main user interface parts in the correct order.
 	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 * @param {boolean} [sceneOnly] - GDI+ only: stop before the menu bar, lower bar and tooltips, see buildGdiScene().
 	 */
-	drawMain(gr) {
+	drawMain(gr, sceneOnly = false) {
 		const drawTimingStart = (grm.debug.showDrawTiming || grm.debug.showDrawExtendedTiming) && new Date();
 
 		this.drawBackgrounds(gr);
@@ -360,6 +385,7 @@ class MainUI {
 		this.drawCustomMenu(gr);
 		this.drawThemeNotification(gr);
 		this.drawShadows(gr);
+		if (sceneOnly) return;
 		this.drawTopMenuBar(gr);
 		this.drawLowerBar(gr);
 		this.drawStyledTooltips(gr);
@@ -373,17 +399,382 @@ class MainUI {
 	}
 
 	/**
+	 * Sets up the GDI+ scene cache. Not used with Direct2D.
+	 *
+	 * The playing time and the waveform repaint a small area many times per second, and every repaint runs the whole
+	 * drawMain(): playlist, panels, text, everything. That is nothing for the GPU, but keeps a CPU core busy with GDI+.
+	 * So everything above the lower bar is kept in one image, and as long as nothing in it has changed, a repaint only
+	 * draws that image plus the menu bar and lower bar.
+	 *
+	 * Every change in the theme asks for a repaint, so the repaint functions are wrapped to mark the image as outdated.
+	 * Repaints inside the lower bar don't count, it is never part of the image.
+	 */
+	initGdiScene() {
+		const scene = { img: null, valid: false, dirtyTime: Date.now(), paintTime: 0 };
+		const markDirty = () => {
+			scene.valid = false;
+			scene.dirtyTime = Date.now();
+		};
+		try {
+			const repaint = window.Repaint.bind(window);
+			const repaintRect = window.RepaintRect.bind(window);
+			const newRepaint = (...args) => {
+				markDirty();
+				repaint(...args);
+			};
+			const newRepaintRect = (x, y, ...args) => {
+				if (!(y >= this.wh - this.lowerBarHeight)) markDirty();
+				repaintRect(x, y, ...args);
+			};
+			window.Repaint = newRepaint;
+			window.RepaintRect = newRepaintRect;
+			if (window.Repaint === newRepaint && window.RepaintRect === newRepaintRect) this.gdiScene = scene;
+		} catch (e) {
+			console.log('>>> GDI+ scene cache is not available, every repaint draws the whole theme', e);
+		}
+	}
+
+	/**
+	 * Renders the GDI+ scene image when it is outdated and nothing has changed for a moment, so it never
+	 * gets in the way while scrolling or during animations. Called by the seekbar timer.
+	 */
+	buildGdiScene() {
+		const scene = this.gdiScene;
+		if (!scene || scene.valid || !this.loadingThemeComplete || Date.now() - scene.dirtyTime < 250) return;
+		if (this.ww < 1 || this.wh < 1) return;
+
+		try {
+			if (!scene.img || scene.img.Width !== this.ww || scene.img.Height !== this.wh) {
+				if (scene.img && typeof scene.img.Dispose === 'function') scene.img.Dispose();
+				scene.img = gdi.CreateImage(this.ww, this.wh);
+			}
+			const g = scene.img.GetGraphics();
+			scene.valid = true; // * Repaint requests made while drawing set this back to false
+			this.drawMain(g, true);
+			scene.img.ReleaseGraphics(g);
+		} catch (e) {
+			this.gdiScene = null; // * Draw everything directly from now on
+			console.log('>>> GDI+ scene cache failed', e);
+		}
+	}
+
+	/**
+	 * Draws the window from the GDI+ scene image.
+	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 * @returns {boolean} False when the image is outdated and drawMain() has to draw everything.
+	 */
+	drawGdiScene(gr) {
+		const scene = this.gdiScene;
+		if (!scene || !scene.valid || scene.img.Width !== this.ww || scene.img.Height !== this.wh ||
+			grm.debug.showDrawTiming || grm.debug.showDrawExtendedTiming || grm.debug.repaintRects.length ||
+			grCfg.settings.showDebugPerformanceOverlay || grCfg.settings.showDebugThemeOverlay ||
+			grCfg.settings.showDebugColorOverlay || grCfg.settings.showDebugAPCACalibrationOverlay) {
+			return false;
+		}
+		const t0 = Date.now();
+		gr.DrawImage(scene.img, 0, 0, this.ww, this.wh, 0, 0, this.ww, this.wh);
+		this.drawTopMenuBar(gr);
+		this.drawLowerBar(gr);
+		this.drawStyledTooltips(gr);
+		scene.paintTime = scene.paintTime * 0.95 + (Date.now() - t0) * 0.05;
+		return true;
+	}
+
+	/**
+	 * Whether the waveform can animate at ~60 fps with GDI+: only while the scene image is in use and drawing
+	 * is quick on this computer. Otherwise it runs at ~30 fps.
+	 * @returns {boolean}
+	 */
+	isGdiSceneFast() {
+		const scene = this.gdiScene;
+		return !!(scene && scene.valid && scene.paintTime < 4);
+	}
+
+	/**
+	 * Whether the osu!-style full-window cover background is active and ready.
+	 * @returns {boolean}
+	 */
+	isCoverBgOsu() {
+		return !!(grSet.styleCoverBgOsu && grSet.layout === 'default' && (grSet.styleBlend || grSet.styleBlend2) && this.albumArt && grCol.imgBlended);
+	}
+
+	/**
+	 * Whether osu! mode should render the cohesive single-ink duotone print backdrop instead of the raw sharp cover.
+	 * Active when "Show album art on the left" is enabled, or when Details / Biography panels are open
+	 * (prevents sharp cover/disc art from colliding with an identical sharp cover behind it and ensures clean text contrast).
+	 * @returns {boolean}
+	 */
+	useOsuDuotoneBackdrop() {
+		return !!(grSet.styleCoverBgOsuShowArt || this.displayDetails || this.displayBiography);
+	}
+
+	/**
+	 * Whether the osu!-style top-left now playing info card is currently visible.
+	 * When true (osu! mode with "Show album art on the left" OFF), the bottom-left lower bar
+	 * artist/title is hidden to avoid showing the title twice.
+	 * @returns {boolean}
+	 */
+	isOsuInfoCardVisible() {
+		return this.isCoverBgOsu() && !grSet.styleCoverBgOsuShowArt &&
+			(fb.IsPlaying || grSet.panelBrowseMode) && !this.displayDetails && !this.displayBiography &&
+			!(this.displayLibrary && grSet.libraryLayout === 'full') &&
+			grSet.layout === 'default' && !(this.displayLyrics && grSet.lyricsLayout !== 'normal');
+	}
+
+	/**
+	 * Draws the osu!-style now playing card on the left (title, artist, album, stats) in place of the album art.
+	 * The card is rendered once per track/size into an image, so the 60 fps seekbar repaints only blit it.
+	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 */
+	drawOsuInfoCard(gr) {
+		if (!fb.IsPlaying && !grSet.panelBrowseMode || this.displayDetails || this.displayBiography ||
+			this.displayLibrary && grSet.libraryLayout === 'full' || grSet.layout !== 'default' ||
+			this.displayLyrics && grSet.lyricsLayout !== 'normal') {
+			this.osuCardTruncatedFields = [];
+			return;
+		}
+
+		const margin = SCALE(36);
+		let panelX = this.ww;
+		try { panelX = this.getPanelX() || this.ww; } catch (e) { panelX = this.ww; }
+		// * Stay clear of the playlist (its now playing card juts out to panelX)
+		const areaW = Math.min(panelX - margin - SCALE(28), this.ww * 0.5) - margin;
+		if (areaW < SCALE(260)) {
+			this.osuCardTruncatedFields = [];
+			return;
+		}
+
+		const metadb = fb.GetNowPlaying();
+		const key = [grStr.title, grStr.artist, grStr.album, grStr.year, areaW, grCol.bg, grCol.lowerBarArtist, grm.colorStyles.getCoverVeilColor(), grSet.styleCoverBgOsuCardAlpha, metadb && metadb.RawPath, this.coverBgKey, grCol.imgBlended ? `${grCol.imgBlended.Width}x${grCol.imgBlended.Height}` : ''].join('|');
+		if (key !== this.osuCardKey) {
+			if (this.osuCardImg && typeof this.osuCardImg.Dispose === 'function') this.osuCardImg.Dispose();
+			this.osuCardKey = key;
+			this.osuCardImg = this.createOsuInfoCard(metadb, areaW, margin);
+		}
+		const img = this.osuCardImg;
+		if (img) gr.DrawImage(img, margin, this.topMenuHeight + margin, img.Width, img.Height, 0, 0, img.Width, img.Height);
+	}
+
+	/**
+	 * Renders the osu!-style now playing card.
+	 * @param {FbMetadbHandle} metadb - The now playing track.
+	 * @param {number} w - The maximum card width; the card shrinks to fit its content.
+	 * @param {number} [cardMargin] - Distance to the window's left edge and the top menu bar.
+	 * @returns {GdiBitmap|null} The card image.
+	 */
+	createOsuInfoCard(metadb, w, cardMargin = SCALE(36)) {
+		try {
+			const pad = SCALE(28);
+			let primary = grCol.lowerBarArtist;
+			let secondary = grCol.lowerBarTitle;
+
+			const fChip   = Font(grFont.fontLowerBarArtist, 15, 0);
+			const fTitle  = Font(grFont.fontLowerBarArtist, 40, 0);
+			const fArtist = Font(grFont.fontLowerBarArtist, 22, 0);
+			const fMeta   = Font(grFont.fontLowerBarTitle, 19, 0);
+
+			const title = $('%title%', metadb) || grStr.title || '';
+			const artist = grStr.artist || '';
+			const albumLine = [grStr.album, grStr.year].filter(Boolean).join(`  ${Unicode.Bullet}  `);
+			const fmt = $('$upper($ext(%path%))[ $info(bitspersample)bit][/$div($info(samplerate),1000)kHz]', metadb);
+			const plays = Number($('%play_count%', metadb)) || 0;
+			const trackRaw = $('[%tracknumber%]', metadb);
+			const track = trackRaw ? trackRaw.replace(/\/.*$/, '').trim() : '';
+			const stats = [grStr.length || '', track ? `Track ${Number(track) || track}` : '', plays > 0 ? `${plays} plays` : ''].filter(Boolean).join('     ');
+
+			// * Use Stringformat bitflags directly: lib-helpers.js / bio-helpers.js override 4-arg StringFormat() to return 0
+			const noWrap = Stringformat.Trim_Ellipsis_Char | Stringformat.No_Wrap;
+			const wrap = Stringformat.Trim_Ellipsis_Char | Stringformat.Line_Limit;
+
+			// * Measure, then fit the card to its content
+			if (!this._osuMeasureImg) this._osuMeasureImg = gdi.CreateImage(1, 1);
+			const tmp = this._osuMeasureImg;
+			const mg = tmp.GetGraphics();
+			mg.SetTextRenderingHint(TextRenderingHint.AntiAlias);
+			const size = (text, font) => mg.MeasureString(text, font, 0, 0, 100000, 10000, 0x00001000);
+			const lineH = (font) => Math.ceil(size('Ag', font).Height);
+			const chipText = fmt ? size(fmt, fChip) : { Width: 0, Height: 0 };
+			const chipH = SCALE(30);
+			const chipW = fmt ? Math.ceil(chipText.Width) + SCALE(26) : 0;
+			const titleLineW = Math.ceil(size(title, fTitle).Width);
+			const artistLineW = Math.ceil(size(artist, fArtist).Width);
+			const albumLineW = albumLine ? Math.ceil(size(albumLine, fMeta).Width) : 0;
+			const contentW = Math.max(
+				chipW,
+				titleLineW,
+				artistLineW,
+				albumLineW,
+				stats ? Math.ceil(size(stats, fMeta).Width) : 0
+			);
+			const cardW = Math.round(Clamp(contentW + pad * 2 + SCALE(8), SCALE(440), w));
+			const innerW = cardW - pad * 2;
+			const titleMaxH = lineH(fTitle) * 2;
+			const fullTitleH = Math.ceil(mg.MeasureString(title, fTitle, 0, 0, innerW, 10000, 0).Height);
+			const titleH = Math.min(fullTitleH, titleMaxH);
+			const titleTruncated = fullTitleH > titleMaxH + 1 || (titleLineW > innerW + 1 && titleH <= lineH(fTitle) + 1);
+			const artistTruncated = artistLineW > innerW + 1;
+			const albumTruncated = !!(albumLine && albumLineW > innerW + 1);
+			const artistH = lineH(fArtist);
+			const metaH = lineH(fMeta);
+			tmp.ReleaseGraphics(mg);
+
+			const gap = SCALE(8);
+			let h = pad;
+			if (fmt) h += chipH + SCALE(16);
+			h += titleH + SCALE(2) + artistH;
+			if (albumLine) h += gap + metaH;
+			if (stats) h += SCALE(14) + SCALE(1) + SCALE(14) + metaH;
+			h += pad;
+
+			const accent = grm.button && grm.button._getCoverAccentColor ? grm.button._getCoverAccentColor() : grCol.primary;
+			const cardStats = grCol.imgBlended ? grm.colorStyles.sampleRegionLuma(grCol.imgBlended, cardMargin, this.topMenuHeight + cardMargin, cardW, h) : null;
+			const isLightCard = cardStats ? cardStats.mean >= 0.50 : grm.colorStyles.colorLuma(primary) < 0.45;
+			const baseAlpha = Clamp(grSet.styleCoverBgOsuCardAlpha, 0, 255);
+			let cardVeil;
+			let cardAlpha = baseAlpha;
+			if (isLightCard) {
+				cardVeil = TintColor(accent, 84);
+				primary = RGB(22, 22, 22);
+				secondary = RGB(66, 66, 66);
+				if (cardStats && cardStats.p15 < 0.60) {
+					const veilL = grm.colorStyles.colorLuma(cardVeil);
+					const needed = Math.ceil(((0.60 - cardStats.p15) / Math.max(0.15, veilL - cardStats.p15)) * 255);
+					cardAlpha = Clamp(Math.max(baseAlpha, Math.min(210, needed)), 0, 255);
+				}
+			} else {
+				cardVeil = ShadeColor(accent, 80);
+				primary = RGB(250, 250, 250);
+				secondary = RGB(214, 214, 214);
+				if (cardStats && cardStats.p85 > 0.40) {
+					const veilL = grm.colorStyles.colorLuma(cardVeil);
+					const needed = Math.ceil(((cardStats.p85 - 0.40) / Math.max(0.15, cardStats.p85 - veilL)) * 255);
+					cardAlpha = Clamp(Math.max(baseAlpha, Math.min(210, needed)), 0, 255);
+				}
+			}
+
+			const img = gdi.CreateImage(cardW, h);
+			const g = img.GetGraphics();
+			g.SetSmoothingMode(SmoothingMode.AntiAlias);
+			g.SetTextRenderingHint(TextRenderingHint.AntiAlias);
+			const r = SCALE(16);
+			g.FillRoundRect(0, 0, cardW - 1, h - 1, r, r, RGBtoRGBA(cardVeil, cardAlpha));
+
+			const cardOriginX = cardMargin;
+			const cardOriginY = this.topMenuHeight + cardMargin;
+			const truncatedFields = [];
+
+			let y = pad;
+			if (fmt) {
+				const lum = (0.299 * GetRed(accent) + 0.587 * GetGreen(accent) + 0.114 * GetBlue(accent)) / 255;
+				g.FillRoundRect(pad, y, chipW, chipH, chipH / 2, chipH / 2, RGBtoRGBA(accent, 235));
+				// * Placed by hand: centered alignment flags are unreliable when drawing into an image
+				const tx = pad + Math.round((chipW - chipText.Width) / 2);
+				const ty = y + Math.round((chipH - chipText.Height) / 2);
+				g.DrawString(fmt, fChip, lum > 0.62 ? RGB(25, 25, 25) : RGB(255, 255, 255), tx, ty, Math.ceil(chipText.Width) + 2, Math.ceil(chipText.Height) + 2, noWrap);
+				y += chipH + SCALE(16);
+			}
+			if (titleTruncated && title) {
+				truncatedFields.push({ x: cardOriginX + pad, y: cardOriginY + y, w: innerW, h: titleH, text: title });
+			}
+			DrawString(g, title, fTitle, primary, pad, y, innerW, titleH, wrap);
+			y += titleH + SCALE(2);
+			if (artistTruncated && artist) {
+				truncatedFields.push({ x: cardOriginX + pad, y: cardOriginY + y, w: innerW, h: artistH, text: artist });
+			}
+			DrawString(g, artist, fArtist, primary, pad, y, innerW, artistH, noWrap);
+			y += artistH;
+			if (albumLine) {
+				y += gap;
+				if (albumTruncated) {
+					truncatedFields.push({ x: cardOriginX + pad, y: cardOriginY + y, w: innerW, h: metaH, text: albumLine });
+				}
+				DrawString(g, albumLine, fMeta, secondary, pad, y, innerW, metaH, noWrap);
+				y += metaH;
+			}
+			this.osuCardTruncatedFields = truncatedFields;
+			if (stats) {
+				y += SCALE(14);
+				g.FillSolidRect(pad, y, innerW, SCALE(1), RGBtoRGBA(primary, 40));
+				y += SCALE(1) + SCALE(14);
+				DrawString(g, stats, fMeta, secondary, pad, y, innerW, metaH, noWrap);
+			}
+			img.ReleaseGraphics(g);
+			return img;
+		}
+		catch (e) {
+			console.log('>>> Error => createOsuInfoCard failed!', e);
+			return null;
+		}
+	}
+
+	/**
+	 * Gets the areas that hold text in osu mode: top bar, lower bar and the active panel. The lower bar and the panel get
+	 * the frosted backing (see composeCoverBg()); the top bar has its own strip (see drawOsuTopBarRibbon()).
+	 * @returns {{top: number, lower: number, panelX: number, panel: boolean}} The layout.
+	 */
+	getCoverBgFrostLayout() {
+		const fullWidth = this.displayDetails || this.displayLyrics && grSet.lyricsLayout !== 'normal' || grSet.layout !== 'default';
+		let panelX = 0;
+		if (!fullWidth) {
+			try { panelX = Math.max(0, Math.round(this.getPanelX() || 0)); } catch (e) { panelX = 0; } // * Panels may not exist yet on startup
+		}
+		return {
+			top: Math.round(this.topMenuHeight || 0),
+			lower: Math.round(this.lowerBarHeight || 0),
+			panelX,
+			panel: panelX < this.ww && !!(fullWidth || (this.displayLibrary || this.displayBiography) && !this.displayPlaylist) // * Playlist uses osu cards instead
+		};
+	}
+
+	/**
 	 * Draws the Main background.
 	 * @param {GdiGraphics} gr - The GDI graphics object.
 	 */
 	drawBackgrounds(gr) {
 		gr.SetSmoothingMode(SmoothingMode.None);
 
-		// * MAIN BACKGROUND * //
-		gr.FillSolidRect(0, 0, this.ww, this.wh, grCol.bg);
+		// * MAIN BACKGROUND & OSU-STYLE COVER BACKGROUND (whole window, incl. top & lower bar) * //
+		const coverBgOsu = this.isCoverBgOsu();
+		if (coverBgOsu) {
+			// * Recompose when the frosted text areas moved (panel switch, layout change) or backdrop mode flipped
+			const layout = this.getCoverBgFrostLayout();
+			const modeTag = this.useOsuDuotoneBackdrop() ? (this.displayBiography ? 'art-bio' : 'art') : 'bg';
+			const key = `${layout.top}|${layout.lower}|${layout.panelX}|${layout.panel}|${modeTag}`;
+			if (key !== this.coverBgKey) {
+				const prevMode = this.coverBgKey ? this.coverBgKey.split('|')[4] : '';
+				if (prevMode && prevMode !== modeTag) {
+					grm.colorStyles.setStyleBlend();
+				} else if (grm.colorStyles.coverBgParts &&
+					grm.colorStyles.coverBgParts.w === this.ww && grm.colorStyles.coverBgParts.h === this.wh) {
+					const img = grm.colorStyles.composeCoverBg(layout);
+					if (img) {
+						grCol.imgBlended = img;
+						grm.colorStyles.adaptOsuBarColors(img);
+					}
+					this.coverBgKey = key;
+				}
+			}
+			const bgUpscaled = grCol.imgBlended.Width !== this.ww || grCol.imgBlended.Height !== this.wh;
+			const bgParts = grm.colorStyles.coverBgParts;
+			const bgFlat = !D2D && !bgUpscaled && bgParts && bgParts.sharp === grCol.imgBlended ? bgParts.flat : null; // * GDI+: frost already drawn in
+			if (bgFlat) {
+				gr.DrawImage(bgFlat, 0, 0, this.ww, this.wh, 0, 0, bgFlat.Width, bgFlat.Height);
+			} else if (bgUpscaled) {
+				gr.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+				gr.DrawImage(grCol.imgBlended, -2, -2, this.ww + 4, this.wh + 4, 0, 0, grCol.imgBlended.Width, grCol.imgBlended.Height);
+			} else {
+				gr.DrawImage(grCol.imgBlended, 0, 0, this.ww, this.wh, 0, 0, grCol.imgBlended.Width, grCol.imgBlended.Height);
+			}
+			if (!bgFlat && bgParts && bgParts.frostLayer && bgParts.frostAlpha > 0) {
+				gr.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+				gr.DrawImage(bgParts.frostLayer, -2, -2, this.ww + 4, this.wh + 4, 0, 0, bgParts.frostLayer.Width, bgParts.frostLayer.Height, 0, bgParts.frostAlpha);
+			}
+		} else {
+			gr.FillSolidRect(0, 0, this.ww, this.wh, grCol.bg);
+		}
 
 		// * ALBUM ART BACKGROUND * //
-		if (!this.displayDetails && (fb.IsPlaying || grSet.panelBrowseMode) && grSet.albumArtBg !== 'none') {
+		if (!coverBgOsu && !this.displayDetails && (fb.IsPlaying || grSet.panelBrowseMode) && grSet.albumArtBg !== 'none') {
 			const width = (
 				grSet.albumArtBg === 'full' || grSet.layout === 'artwork' ||
 				this.displayLyrics && grSet.lyricsLayout !== 'normal'
@@ -399,9 +790,46 @@ class MainUI {
 
 		// * BLENDED BACKGROUND FOR HOME PANEL IN ARTWORK LAYOUT & WHEN LYRICS LAYOUT IS FULL * //
 		if (grSet.styleBlend && this.albumArt && grCol.imgBlended &&
-			(this.displayArtworkLayoutCover() || this.displayLyrics && grSet.lyricsLayout !== 'normal')) {
+			(this.displayArtworkLayoutCover() || this.displayLyrics && grSet.lyricsLayout !== 'normal') && !coverBgOsu) { // * osu mode: already drawn above, with the frost
 			gr.DrawImage(grCol.imgBlended, 0, 0, this.ww, this.wh, 0, 0, grCol.imgBlended.Width, grCol.imgBlended.Height);
 		}
+	}
+
+	/**
+	 * Redraws one area of the osu!-style background exactly as drawBackgrounds() shows it: the sharp cover with the
+	 * frost layer on top. Panels use it to hide rows that overlap the top and lower bar; drawing only
+	 * grCol.imgBlended there would wipe out the frost.
+	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 * @param {number} x - The x-coordinate of the area.
+	 * @param {number} y - The y-coordinate of the area.
+	 * @param {number} w - The width of the area, cut off at the window edge.
+	 * @param {number} h - The height of the area, cut off at the window edge.
+	 */
+	drawCoverBgArea(gr, x, y, w, h) {
+		const x1 = Math.max(0, Math.round(x));
+		const y1 = Math.max(0, Math.round(y));
+		const aw = Math.min(this.ww, Math.round(x + w)) - x1;
+		const ah = Math.min(this.wh, Math.round(y + h)) - y1;
+		if (aw < 1 || ah < 1) return;
+
+		const img = grCol.imgBlended;
+		const parts = grm.colorStyles.coverBgParts;
+		const upscaled = img.Width !== this.ww || img.Height !== this.wh;
+		if (!D2D && !upscaled && parts && parts.sharp === img && parts.flat) {
+			gr.DrawImage(parts.flat, x1, y1, aw, ah, x1, y1, aw, ah);
+			return;
+		}
+
+		// * Same stretch as in drawBackgrounds(): 2px past every window edge
+		const drawStretched = (layer, alpha) => {
+			const sx = layer.Width / (this.ww + 4);
+			const sy = layer.Height / (this.wh + 4);
+			gr.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+			gr.DrawImage(layer, x1, y1, aw, ah, (x1 + 2) * sx, (y1 + 2) * sy, aw * sx, ah * sy, 0, alpha);
+		};
+		if (upscaled) drawStretched(img, 255);
+		else gr.DrawImage(img, x1, y1, aw, ah, x1, y1, aw, ah); // * 1:1, stays sharp
+		if (parts && parts.frostLayer && parts.frostAlpha > 0) drawStretched(parts.frostLayer, parts.frostAlpha);
 	}
 
 	/**
@@ -440,15 +868,124 @@ class MainUI {
 	}
 
 	/**
+	 * Draws the sharp full-color album art mounted on a disciplined editorial stage over the duotone osu! backdrop.
+	 * Pre-renders the bicubic cover, grounded two-step contact shadow, and 1px cardstock hairline once per track/size.
+	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 * @param {number} [imgAlpha] - Drawing opacity (0..255).
+	 */
+	drawOsuFramedArt(gr, imgAlpha = 255) {
+		const src = this.albumArt;
+		if (!src || !src.Width || !src.Height) return;
+
+		let panelX = this.ww;
+		try { panelX = this.getPanelX() || this.ww; } catch (e) { panelX = this.ww; }
+		const hasSidePanel = this.displayPlaylist || this.displayLibrary || this.displayBiography;
+		const stageW = hasSidePanel ? Math.min(panelX, this.ww * 0.5) : this.ww;
+		const marginL = this.edgeMargin;
+		const marginR = hasSidePanel ? SCALE(36) : this.edgeMargin;
+		const marginV = SCALE(28);
+		const availW = Math.max(1, stageW - marginL - marginR);
+		const availH = Math.max(1, this.wh - this.topMenuHeight - this.lowerBarHeight - marginV * 2);
+		if (availW < SCALE(120) || availH < SCALE(120)) return;
+
+		const scale = Math.min(availW / src.Width, availH / src.Height);
+		const artW = Math.max(1, Math.round(src.Width * scale));
+		const artH = Math.max(1, Math.round(src.Height * scale));
+		const artX = Math.round(marginL + (availW - artW) / 2);
+		const artY = Math.round(this.topMenuHeight + marginV + (availH - artH) / 2);
+		const pad = SCALE(28);
+
+		const metadb = fb.GetNowPlaying();
+		const key = [
+			metadb && metadb.RawPath, this.albumArtRev, src.Width, src.Height,
+			artW, artH, artX, artY, this.coverBgKey, grCol.bg
+		].join('|');
+
+		if (key !== this.osuFramedArtKey || !this.osuFramedArtImg) {
+			if (this.osuFramedArtImg && typeof this.osuFramedArtImg.Dispose === 'function') {
+				this.osuFramedArtImg.Dispose();
+			}
+			this.osuFramedArtKey = key;
+
+			const bgSx = grCol.imgBlended && this.ww > 0 ? grCol.imgBlended.Width / this.ww : 1;
+			const bgSy = grCol.imgBlended && this.wh > 0 ? grCol.imgBlended.Height / this.wh : 1;
+			const bgStats = grCol.imgBlended
+				? grm.colorStyles.sampleRegionLuma(grCol.imgBlended, artX * bgSx, artY * bgSy, artW * bgSx, artH * bgSy)
+				: null;
+			const isLightBg = !!(bgStats && bgStats.mean >= 0.55);
+
+			const bmpW = artW + pad * 2;
+			const bmpH = artH + pad * 2;
+			const framed = gdi.CreateImage(bmpW, bmpH);
+
+			// * Grounded two-step shadow rendered at half-res (ambient elevation + tight bottom contact)
+			const sw = Math.max(2, Math.round(bmpW * 0.5));
+			const sh = Math.max(2, Math.round(bmpH * 0.5));
+			const sPad = pad * 0.5;
+			const sArtW = artW * 0.5;
+			const sArtH = artH * 0.5;
+			const shadow = gdi.CreateImage(sw, sh);
+			let sg = shadow.GetGraphics();
+			sg.FillSolidRect(sPad, sPad + SCALE(5), sArtW, sArtH, RGBA(0, 0, 0, isLightBg ? 48 : 118));
+			shadow.ReleaseGraphics(sg);
+			shadow.StackBlur(Math.max(2, Math.round(SCALE(8))));
+			sg = shadow.GetGraphics();
+			sg.FillSolidRect(sPad, sPad + SCALE(1.5), sArtW, sArtH, RGBA(0, 0, 0, isLightBg ? 34 : 92));
+			shadow.ReleaseGraphics(sg);
+			shadow.StackBlur(Math.max(1, Math.round(SCALE(2))));
+
+			// * Overscan bicubic resize avoids GDI+ 2px border artifact
+			const scaled = src.Resize(artW + 4, artH + 4, InterpolationMode.HighQualityBicubic);
+
+			const g = framed.GetGraphics();
+			g.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+			g.DrawImage(shadow, 0, 0, bmpW, bmpH, 0, 0, sw, sh);
+			g.SetInterpolationMode(InterpolationMode.NearestNeighbor);
+			g.DrawImage(scaled, pad, pad, artW, artH, 2, 2, artW, artH);
+			// * Crisp architectural boundary: 1px dark outer hairline + 1px subtle inner cardstock keyline
+			g.SetSmoothingMode(SmoothingMode.None);
+			g.DrawRect(pad - 1, pad - 1, artW + 1, artH + 1, 1, isLightBg ? RGBA(0, 0, 0, 62) : RGBA(0, 0, 0, 160));
+			g.DrawRect(pad, pad, artW - 1, artH - 1, 1, isLightBg ? RGBA(255, 255, 255, 120) : RGBA(255, 255, 255, 42));
+			framed.ReleaseGraphics(g);
+
+			if (typeof shadow.Dispose === 'function') shadow.Dispose();
+			if (typeof scaled.Dispose === 'function') scaled.Dispose();
+			this.osuFramedArtImg = framed;
+		}
+
+		if (this.osuFramedArtImg) {
+			gr.DrawImage(
+				this.osuFramedArtImg,
+				artX - pad, artY - pad,
+				this.osuFramedArtImg.Width, this.osuFramedArtImg.Height,
+				0, 0, this.osuFramedArtImg.Width, this.osuFramedArtImg.Height,
+				0, imgAlpha
+			);
+		}
+	}
+
+	/**
 	 * Draws the big album art on the left side.
 	 * @param {GdiGraphics} gr - The GDI graphics object.
 	 * @param {number} [alpha] - The alpha to apply to the album art image.
 	 */
 	drawAlbumArt(gr, alpha) {
-		if (!fb.IsPlaying && !grSet.panelBrowseMode || !this.albumArt || !this.albumArtScaled ||
+		if (this.isCoverBgOsu() && !grSet.styleCoverBgOsuShowArt) { this.drawOsuInfoCard(gr); return; } // * osu mode: the background is the cover
+		if (!fb.IsPlaying && !grSet.panelBrowseMode || !this.albumArt ||
 			!this.albumArtDisplayed() || this.displayLibrarySplit()) {
 			return;
 		}
+		// * osu! showcase mode: crisp framed full-color cover over the duotone print backdrop
+		if (this.isCoverBgOsu() && grSet.styleCoverBgOsuShowArt && !this.displayDetails &&
+			!(this.displayBiography && grSet.biographyLayout === 'full') &&
+			grSet.layout === 'default' && !(this.displayLyrics && grSet.lyricsLayout !== 'normal')) {
+			this.drawOsuFramedArt(gr, alpha === undefined ? 255 : alpha);
+			return;
+		}
+		if (!this.albumArtScaled && this.albumArtSize.w > 0 && this.albumArtSize.h > 0) {
+			this.setAlbumArtScaled(true);
+		}
+		if (!this.albumArtScaled) return;
 
 		// * Details' drawDiscArt() already draws (and opacity-composites) the album art itself when active
 		if (alpha === undefined && this.displayDetails && grm.details.discArtRenderable()) {
@@ -596,6 +1133,7 @@ class MainUI {
 	 */
 	drawPauseBtn(gr) {
 		if (!fb.IsPaused) return;
+		if (this.isCoverBgOsu() && !grSet.styleCoverBgOsuShowArt) return; // * No album art to sit on in osu mode
 
 		const buttonCanDisplay =
 			grSet.showPause && this.themeNotification === '' && this.themePresetName === '' && !this.doubleClicked &&
@@ -666,6 +1204,7 @@ class MainUI {
 	 * @param {number|false} opaqueBacking - The opaque backing color to fill first, or `false` to skip it.
 	 */
 	drawLyricsBackground(gr, x, y, w, h, opaqueBacking) {
+		if (this.isCoverBgOsu()) return; // * osu mode: drawBackgrounds already rendered the unified backdrop + frost layer
 		if (opaqueBacking !== false) {
 			gr.SetSmoothingMode(SmoothingMode.None);
 			gr.FillSolidRect(x, y, w, h, opaqueBacking);
@@ -858,6 +1397,7 @@ class MainUI {
 	 * @param {GdiGraphics} gr - The GDI graphics object.
 	 */
 	drawShadows(gr) {
+		if (this.isCoverBgOsu()) return; // * osu mode: no panel divider lines/shadows over the cover background
 		grm.debug.setDebugProfile(grm.debug.showDrawExtendedTiming, 'create', 'on_paint -> draw shadows');
 
 		gr.SetSmoothingMode(SmoothingMode.Default);
@@ -949,11 +1489,41 @@ class MainUI {
 	}
 
 	/**
+	 * Draws the osu! lazer-style crisp top toolbar strip (exact topMenuHeight, nothing bleeds below it):
+	 * a see-through veil tinted with the cover's main color and a 1px accent line at its bottom edge.
+	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 */
+	drawOsuTopBarRibbon(gr) {
+		const alpha = Clamp(grSet.styleCoverBgOsuTopBarAlpha, 0, 255);
+		if (alpha <= 0) return;
+
+		const w = Math.round(this.ww);
+		const h = Math.round(this.topMenuHeight);
+		if (w < 4 || h < 4 || !grCol.imgBlended) return;
+
+		const accent = grm.button && grm.button._getCoverAccentColor ? grm.button._getCoverAccentColor() : grCol.primary;
+		const isLight = grm.colorStyles.colorLuma(grCol.menuTextNormal) < 0.45;
+		const veilCol = isLight ? TintColor(accent, 86) : ShadeColor(accent, 82);
+		gr.SetSmoothingMode(SmoothingMode.None);
+		gr.FillSolidRect(0, 0, w, h, RGBtoRGBA(veilCol, alpha));
+
+		const lineCol = isLight ? accent : TintColor(accent, 28);
+		const lineAlpha = Clamp(Math.round((isLight ? 175 : 185) * Math.min(1, alpha / 195)), 0, 255);
+		if (lineAlpha > 0) {
+			gr.FillSolidRect(0, h - 1, w, 1, RGBtoRGBA(lineCol, lineAlpha));
+		}
+	}
+
+	/**
 	 * Draws the top menu bar.
 	 * @param {GdiGraphics} gr - The GDI graphics object.
 	 */
 	drawTopMenuBar(gr) {
 		grm.debug.setDebugProfile(grm.debug.showDrawExtendedTiming, 'create', 'on_paint -> top menu bar');
+
+		if (this.isCoverBgOsu()) {
+			this.drawOsuTopBarRibbon(gr);
+		}
 
 		const noPlaylistHistoryBtns = !this.displayPlaylist && !this.displayPlaylistArtwork;
 		const buttons = Object.values(grm.button.btn);
@@ -992,27 +1562,53 @@ class MainUI {
 		// * Apply better anti-aliasing on smaller font sizes in HD res
 		gr.SetTextRenderingHint(!RES._4K && (grSet.lowerBarFontSize_layout < 18 || grSet.displayScale < 100) ? TextRenderingHint.ClearTypeGridFit : TextRenderingHint.AntiAliasGridFit);
 
-		// * Artist, tracknum, title
-		if (this.lowerBarOneLine || this.lowerBarTwoLines && grSet.layout === 'default') {
-			DrawString(gr, grStr.artistLower, grFont.lowerBarArtist, grCol.lowerBarArtist, this.lowerBarArtistX, this.lowerBarArtistY, this.lowerBarAvailableW - this.lowerBarFlagW, this.lowerBarArtistH, Stringformat.Trim_Ellipsis_Char);
-		}
-		gr.DrawString(this.getFormattedString('lowerBarTrackNum'), grFont.lowerBarTitle, grCol.lowerBarTitle, this.lowerBarTrackNumX, this.lowerBarTrackNumY, this.lowerBarTrackNumW - this.lowerBarTimeAreaW, this.lowerBarTitleH, StringFormat(0, 0, 4, 0x00001000));
-		DrawString(gr, grStr.titleLower, grFont.lowerBarTitle, grCol.lowerBarTitle, this.lowerBarTitleX, this.lowerBarTitleY, this.lowerBarAvailableW - this.lowerBarTrackNumW, this.lowerBarTitleH, Stringformat.Trim_Ellipsis_Char);
+		// * Typographic contrast helper for osu! mode: zero boxes/fog on the lower artwork; uses a tight
+		// * glyph cushion when the cover behind that side has busy stripes/typography, or a subtle 1px shadow otherwise.
+		const osuLower = this.isCoverBgOsu() ? grm.colorStyles.osuLowerBar : null;
+		const drawWithCushion = (fn, text, font, col, x, y, w, h, fmt, zone) => {
+			if (zone && zone.cushion) {
+				if (zone.tightOutline) {
+					fn(text, font, zone.cushion, x - 1, y, w, h, fmt);
+					fn(text, font, zone.cushion, x + 1, y, w, h, fmt);
+					fn(text, font, zone.cushion, x, y - 1, w, h, fmt);
+					fn(text, font, zone.cushion, x, y + 1, w, h, fmt);
+				} else {
+					fn(text, font, zone.cushion, x, y + 1, w, h, fmt);
+				}
+			}
+			fn(text, font, col, x, y, w, h, fmt);
+		};
+		const drawStr = (t, f, c, x, y, w, h, fmt) => DrawString(gr, t, f, c, x, y, w, h, fmt);
+		const drawGrStr = (t, f, c, x, y, w, h, fmt) => gr.DrawString(t, f, c, x, y, w, h, fmt);
 
-		// * Artist country flags
-		if (grSet.showLowerBarArtist_layout && grSet.showLowerBarArtistFlags_layout && (grSet.layout === 'default' || grSet.layout !== 'default' && !this.lowerBarTwoLines)) {
-			this.drawArtistCountryFlag(gr, 'lowerBar');
+		// * Artist, tracknum, title (hidden in osu! mode when the top-left info card already shows them)
+		const hideLowerLeft = this.isOsuInfoCardVisible();
+		const lowerBarFmt = Stringformat.Trim_Ellipsis_Char | Stringformat.No_Wrap;
+		const trackNumStr = this.getFormattedString('lowerBarTrackNum');
+		const leftZone = osuLower ? osuLower.left : null;
+		const rightZone = osuLower ? osuLower.right : null;
+		if (!hideLowerLeft) {
+			if (this.lowerBarOneLine || this.lowerBarTwoLines && grSet.layout === 'default') {
+				drawWithCushion(drawStr, grStr.artistLower, grFont.lowerBarArtist, grCol.lowerBarArtist, this.lowerBarArtistX, this.lowerBarArtistY, this.lowerBarAvailableW - this.lowerBarFlagW, this.lowerBarArtistH, lowerBarFmt, leftZone);
+			}
+			drawWithCushion(drawGrStr, trackNumStr, grFont.lowerBarTitle, grCol.lowerBarTitle, this.lowerBarTrackNumX, this.lowerBarTrackNumY, this.lowerBarTrackNumW - this.lowerBarTimeAreaW, this.lowerBarTitleH, StringFormat(0, 0, 4, 0x00001000), leftZone);
+			drawWithCushion(drawStr, grStr.titleLower, grFont.lowerBarTitle, grCol.lowerBarTitle, this.lowerBarTitleX, this.lowerBarTitleY, this.lowerBarAvailableW - this.lowerBarTrackNumW, this.lowerBarTitleH, lowerBarFmt, leftZone);
+
+			// * Artist country flags
+			if (grSet.showLowerBarArtist_layout && grSet.showLowerBarArtistFlags_layout && (grSet.layout === 'default' || grSet.layout !== 'default' && !this.lowerBarTwoLines)) {
+				this.drawArtistCountryFlag(gr, 'lowerBar');
+			}
 		}
 
 		// * Playback time, length, disc number
 		gr.SetSmoothingMode(SmoothingMode.HighQuality);
 		if (grSet.showPlaybackTime_layout && (fb.PlaybackLength > 0 || grSet.panelBrowseMode && grStr.time !== grCfg.lowerBarStoppedTime)) { // * Playing track
-			gr.DrawString(grStr.disc, grFont.lowerBarDisc, grCol.lowerBarTitle, this.lowerBarDiscX, this.lowerBarDiscY, this.lowerBarDiscW, this.lowerBarDiscH, StringFormat(2, 0));
-			gr.DrawString(grStr.time, grFont.lowerBarTime, grCol.lowerBarTime, this.lowerBarTimeX, this.lowerBarTimeY, this.lowerBarTimeW, this.lowerBarTimeH, StringFormat(2, 0));
-			gr.DrawString(grStr.length, grFont.lowerBarLength, grCol.lowerBarLength, this.lowerBarLengthX, this.lowerBarLengthY, this.lowerBarLengthW, this.lowerBarLengthH, StringFormat(2, 0));
+			drawWithCushion(drawGrStr, grStr.disc, grFont.lowerBarDisc, grCol.lowerBarLength, this.lowerBarDiscX, this.lowerBarDiscY, this.lowerBarDiscW, this.lowerBarDiscH, StringFormat(2, 0), rightZone);
+			drawWithCushion(drawGrStr, grStr.time, grFont.lowerBarTime, grCol.lowerBarTime, this.lowerBarTimeX, this.lowerBarTimeY, this.lowerBarTimeW, this.lowerBarTimeH, StringFormat(2, 0), rightZone);
+			drawWithCushion(drawGrStr, grStr.length, grFont.lowerBarLength, grCol.lowerBarLength, this.lowerBarLengthX, this.lowerBarLengthY, this.lowerBarLengthW, this.lowerBarLengthH, StringFormat(2, 0), rightZone);
 		}
 		else if (grSet.showPlaybackTime_layout && fb.IsPlaying && this.isStreaming) { // * Streaming, but still want to show time
-			gr.DrawString(grStr.time, grFont.lowerBarTime, grCol.lowerBarTime, this.lowerBarTimeX, this.lowerBarTimeY, this.lowerBarTimeW, this.lowerBarTimeH, StringFormat(2, 0));
+			drawWithCushion(drawGrStr, grStr.time, grFont.lowerBarTime, grCol.lowerBarTime, this.lowerBarTimeX, this.lowerBarTimeY, this.lowerBarTimeW, this.lowerBarTimeH, StringFormat(2, 0), rightZone);
 		}
 		else { // * Not playing anything, will show theme version or update link if available
 			let offset = 0;
@@ -1028,20 +1624,29 @@ class MainUI {
 			}
 		}
 
+		const setLowerBtn = (key, x, y, w, h, id, tip) => {
+			const b = grm.button.btn[key];
+			if (b) { b.x = x; b.y = y; b.w = w; b.h = h; }
+			else grm.button.btn[key] = new Button(x, y, w, h, id, '', tip);
+		};
 		// * ARTIST PLAYLIST BTN * //
-		if (grSet.showLowerBarArtist_layout) {
-			grm.button.btn.artistPlaylist = new Button(this.lowerBarArtistX, this.lowerBarArtistY,
-			this.lowerBarArtistW, this.lowerBarArtistH, 'ArtistBtn', '', 'Display artist playlist');
+		if (!hideLowerLeft && grSet.showLowerBarArtist_layout) {
+			setLowerBtn('artistPlaylist', this.lowerBarArtistX, this.lowerBarArtistY,
+			this.lowerBarArtistW, this.lowerBarArtistH, 'ArtistBtn', 'Display artist playlist');
+		} else if (grm.button.btn.artistPlaylist) {
+			delete grm.button.btn.artistPlaylist;
 		}
 		// * TITLE NOW PLAYING BTN * //
-		if (grSet.showLowerBarTitle_layout) {
-			grm.button.btn.titleNowPlaying = new Button(this.lowerBarTitleX, this.lowerBarTitleY,
-			this.lowerBarTitleW - this.lowerBarTrackNumW, this.lowerBarTitleH, 'TitleBtn', '', 'Show now playing');
+		if (!hideLowerLeft && grSet.showLowerBarTitle_layout) {
+			setLowerBtn('titleNowPlaying', this.lowerBarTitleX, this.lowerBarTitleY,
+			this.lowerBarTitleW - this.lowerBarTrackNumW, this.lowerBarTitleH, 'TitleBtn', 'Show now playing');
+		} else if (grm.button.btn.titleNowPlaying) {
+			delete grm.button.btn.titleNowPlaying;
 		}
 		// * PLAYBACK TIME REMAINING BTN * //
 		if (grSet.showPlaybackTime_layout) {
-			grm.button.btn.playbackTime = new Button(this.ww - this.lowerBarTimeAreaW - this.edgeMargin, this.lowerBarTimeY,
-			this.lowerBarTimeAreaW, this.lowerBarTimeH, 'PlaybackTime', '', 'Switch playback time');
+			setLowerBtn('playbackTime', this.ww - this.lowerBarTimeAreaW - this.edgeMargin, this.lowerBarTimeY,
+			this.lowerBarTimeAreaW, this.lowerBarTimeH, 'PlaybackTime', 'Switch playback time');
 		}
 		// * VOLUME BTN * //
 		if (grSet.showVolumeBtn_layout) {
@@ -1103,27 +1708,54 @@ class MainUI {
 	 * @param {GdiGraphics} gr - The GDI graphics object.
 	 */
 	drawStyledTooltips(gr) {
-		if (!grSet.showStyledTooltips) return;
+		if (!grSet.showStyledTooltips || this.styledTooltipText === '') return;
 
 		grm.debug.setDebugProfile(grm.debug.showDrawExtendedTiming, 'create', 'on_paint -> styled tooltips');
 
-		const offset = SCALE(30);
-		const padding = SCALE(15);
-		const edgeSpace = padding * 0.5;
-		const arc = SCALE(6);
+		const offset = SCALE(24);
+		const padX = SCALE(14);
+		const padY = SCALE(10);
+		const edgeSpace = SCALE(10);
+		const arc = SCALE(8);
+		const maxW = Math.max(SCALE(200), Math.min(SCALE(540), Math.round(this.ww * 0.42), this.ww - edgeSpace * 2));
 
-		this.styledToolTipW = Math.min(gr.MeasureString(this.styledTooltipText, grFont.tooltip, 0, 0, 0, 0).Width + padding + 1, this.ww - (this.state.mouse_x > this.ww * 0.85 ? this.state.mouse_x - this.ww * 0.15 : this.state.mouse_x) - edgeSpace);
-		this.styledToolTipH = Math.min(gr.MeasureString(this.styledTooltipText, grFont.tooltip, 0, 0, this.styledToolTipW, this.wh).Height + padding, this.wh - (this.state.mouse_y > this.wh * 0.85 ? this.state.mouse_y - this.wh * 0.15 : this.state.mouse_y) - edgeSpace - offset);
-		this.styledToolTipX = this.state.mouse_x > this.ww * 0.85 ? this.state.mouse_x - this.styledToolTipW : this.state.mouse_x; // * When tooltip is too close to the right edge, it will be drawn on the left side of the mouse cursor
-		this.styledToolTipY = this.state.mouse_y > this.wh * 0.85 ? this.state.mouse_y - this.styledToolTipH : this.state.mouse_y + offset; // * When tooltip is too close to the bottom edge, it will be drawn on the top side of the mouse cursor
+		const singleW = Math.ceil(gr.MeasureString(this.styledTooltipText, grFont.tooltip, 0, 0, 100000, 10000, 0x00001000).Width);
+		this.styledToolTipW = Math.min(singleW + padX * 2 + SCALE(4), maxW);
+		const innerW = Math.max(SCALE(40), this.styledToolTipW - padX * 2);
+		const textH = Math.ceil(gr.MeasureString(this.styledTooltipText, grFont.tooltip, 0, 0, innerW, this.wh, 0).Height);
+		this.styledToolTipH = Math.min(textH + padY * 2 + SCALE(2), Math.max(SCALE(40), this.wh - edgeSpace * 2));
 
-		if (this.styledTooltipText === '') return;
+		const rawX = this.state.mouse_x > this.ww * 0.85 ? this.state.mouse_x - this.styledToolTipW : this.state.mouse_x;
+		const rawY = this.state.mouse_y + offset + this.styledToolTipH > this.wh - edgeSpace
+			? this.state.mouse_y - this.styledToolTipH - SCALE(12)
+			: this.state.mouse_y + offset;
+		this.styledToolTipX = Math.round(Clamp(rawX, edgeSpace, Math.max(edgeSpace, this.ww - edgeSpace - this.styledToolTipW)));
+		this.styledToolTipY = Math.round(Clamp(rawY, edgeSpace, Math.max(edgeSpace, this.wh - edgeSpace - this.styledToolTipH)));
+
+		let bgCol = RGBtoRGBA(grCol.popupBg, 225);
+		let borderCol = 0x64000000;
+		let txtCol = grCol.popupText;
+		if (this.isCoverBgOsu()) {
+			const accent = grm.button && grm.button._getCoverAccentColor ? grm.button._getCoverAccentColor() : grCol.primary;
+			bgCol = RGBtoRGBA(ShadeColor(accent, 84), 236);
+			borderCol = RGBtoRGBA(TintColor(accent, 25), 110);
+			txtCol = RGB(248, 248, 248);
+		}
+		else if (grm.colorStyles && grm.colorStyles.colorLuma) {
+			const bgL = grm.colorStyles.colorLuma(grCol.popupBg);
+			const txtL = grm.colorStyles.colorLuma(txtCol);
+			if (Math.abs(bgL - txtL) < 0.35) {
+				txtCol = bgL < 0.45 ? RGB(246, 246, 246) : RGB(20, 20, 20);
+				borderCol = bgL < 0.45 ? RGBA(255, 255, 255, 55) : RGBA(0, 0, 0, 100);
+			}
+		}
 
 		// * Apply better anti-aliasing on smaller font sizes in HD res
+		gr.SetSmoothingMode(SmoothingMode.AntiAlias);
 		gr.SetTextRenderingHint(!RES._4K && (grSet.tooltipFontSize_layout < 18 || grSet.displayScale < 100) ? TextRenderingHint.ClearTypeGridFit : TextRenderingHint.AntiAliasGridFit);
-		gr.FillRoundRect(this.styledToolTipX, this.styledToolTipY, this.styledToolTipW, this.styledToolTipH, arc, arc, RGBtoRGBA(grCol.popupBg, 220));
-		gr.DrawRoundRect(this.styledToolTipX, this.styledToolTipY, this.styledToolTipW, this.styledToolTipH, arc, arc, SCALE(2), 0x64000000);
-		gr.DrawString(this.styledTooltipText, grFont.tooltip, grCol.popupText, this.styledToolTipX + padding * 0.5, this.styledToolTipY + padding * 0.5, this.styledToolTipW - padding, this.styledToolTipH - padding, StringFormat(0, 0, 4));
+		gr.FillRoundRect(this.styledToolTipX, this.styledToolTipY, this.styledToolTipW, this.styledToolTipH, arc, arc, bgCol);
+		gr.DrawRoundRect(this.styledToolTipX + 0.5, this.styledToolTipY + 0.5, this.styledToolTipW - 1, this.styledToolTipH - 1, arc, arc, 1, borderCol);
+		gr.DrawString(this.styledTooltipText, grFont.tooltip, txtCol, this.styledToolTipX + padX, this.styledToolTipY + padY, innerW, this.styledToolTipH - padY * 2, StringFormat(0, 0, 4));
 
 		this.repaintStyledTooltips(this.styledToolTipX - offset * 2, this.styledToolTipY - offset, this.styledToolTipW + offset * 4, this.styledToolTipH + offset * 2);
 
@@ -1234,6 +1866,14 @@ class MainUI {
 	}
 
 	/**
+	 * Whether the taller lower bar layout (enlarged Play button, Now Playing text, and Pills waveform) is active.
+	 * @returns {boolean}
+	 */
+	isRoomyLowerBar() {
+		return grSet.layout === 'default' && grSet.seekbar === 'waveformbar' && grSet.waveformBarDesign === 'pills';
+	}
+
+	/**
 	 * Gets the height of the seekbar based on the current configuration.
 	 * The height is determined by the type of seekbar set in the configuration: 'progressbar', 'peakmeterbar', or 'waveformbar'.
 	 * @returns {number} The height of the configured seekbar. If none of the conditions are met, undefined is returned.
@@ -1245,10 +1885,24 @@ class MainUI {
 		const seekbarHeight = {
 			progressbar:  SCALE(layoutNotDefault && progressBarDefaultOrRounded ? 10 : 12),
 			peakmeterbar: SCALE(layoutNotDefault ? 16 : 26),
-			waveformbar:  SCALE(layoutNotDefault ? 16 : 26)
+			waveformbar:  SCALE(layoutNotDefault ? 16 : this.isRoomyLowerBar() ? 38 : 26)
 		};
 
 		return seekbarHeight[grSet.seekbar] || SCALE(12);
+	}
+
+	/**
+	 * Gets the vertical center of the controls/text row in the roomy lower bar,
+	 * anchored tightly (12px) above the lifted Pills waveform so they move together as one cohesive unit.
+	 * @returns {number}
+	 */
+	getRoomyControlsCenterY() {
+		const btnSize = SCALE(grSet.transportButtonSize_layout);
+		const playSize = grSet.styleTransportButtons === 'cover'
+			? Math.round(btnSize * (grm.button ? grm.button.coverPlayScale : 1.58))
+			: btnSize;
+		const waveTop = Math.round(this.wh - SCALE(28) - this.getSeekbarHeight());
+		return Math.round(waveTop - SCALE(12) - playSize * 0.5);
 	}
 
 	/**
@@ -1256,10 +1910,23 @@ class MainUI {
 	 * @returns {number} The calculated y-position of the seekbar.
 	 */
 	getSeekbarY() {
+		if (this.isRoomyLowerBar()) {
+			return Math.round(this.wh - SCALE(28) - this.seekbarHeight);
+		}
 		return grSet.layout === 'default' ? Math.round(this.wh - this.edgeMargin) :
 											Math.round(this.lowerBarTitleY + this.lowerBarTitleH +
 											(!fb.IsPlaying ? SCALE(grSet.layout !== 'default' ? 10 : 12) :
 											this.seekbarHeight * (grSet.seekbar === 'waveformbar' ? 0.33 : grSet.seekbar === 'peakmeterbar' ? 0.5 : 1)));
+	}
+
+	/**
+	 * Gets the lower bar height. The Pills waveform gets a taller lower bar in the Default layout
+	 * so the enlarged Play button, Now Playing text, and lifted waveform have comfortable room (trimming the playlist bottom).
+	 * @returns {number} The lower bar height.
+	 */
+	getLowerBarHeight() {
+		if (this.isRoomyLowerBar()) return SCALE(166);
+		return SCALE(grSet.layout === 'default' && grSet.styleTransportButtons === 'cover' ? 136 : 120);
 	}
 
 	/**
@@ -1268,6 +1935,9 @@ class MainUI {
 	 */
 	getLowerBarButtonsY() {
 		const buttonSize = SCALE(grSet.transportButtonSize_layout);
+		if (this.isRoomyLowerBar()) {
+			return Math.round(this.getRoomyControlsCenterY() - buttonSize * 0.5);
+		}
 		const baseButtonSize = SCALE(32);
 		const baseTextHeight = SCALE(18);
 		const textHeightDiff = SCALE(grSet.lowerBarFontSize_layout) - baseTextHeight;
@@ -1281,6 +1951,10 @@ class MainUI {
 	 * @returns {number} The calculated y-position.
 	 */
 	getLowerBarTextY() {
+		if (this.isRoomyLowerBar()) {
+			const centerY = this.getRoomyControlsCenterY();
+			return this.lowerBarTwoLines ? Math.round(centerY) : Math.round(centerY - this.lowerBarTitleH * 0.5);
+		}
 		const lowerBarContentHeight = this.lowerBarTitleH + this.lowerBarTextMargin;
 
 		return grSet.layout === 'default' ? Math.round(this.lowerBarTop + (this.lowerBarHeight - lowerBarContentHeight) / 2) :
@@ -1331,7 +2005,7 @@ class MainUI {
 		this.edgeMarginBoth = this.edgeMargin * 2;
 		this.pauseSize      = SCALE(100);
 		this.topMenuHeight  = SCALE(40);
-		this.lowerBarHeight = SCALE(120);
+		this.lowerBarHeight = this.getLowerBarHeight();
 		this.seekbarHeight  = this.getSeekbarHeight();
 		this.seekbarWidth   = this.ww - this.edgeMarginBoth;
 		this.seekbarX       = this.edgeMargin;
@@ -1362,9 +2036,13 @@ class MainUI {
 	setLowerBarMainMetrics(gr, metricsCalculated) {
 		this.lowerBarTop = this.wh - this.lowerBarHeight;
 
+		const btnSize = SCALE(grSet.transportButtonSize_layout);
+		const isCover = grSet.styleTransportButtons === 'cover';
+		const coverExtra = isCover ? Math.round(btnSize * ((grm.button ? grm.button.coverPlayScale : 1.58) - 1)) + SCALE(56) : 0;
 		this.lowerBarTotalBtnW =
-			this.lowerBarBtnCount * SCALE(grSet.transportButtonSize_layout) +
-			(this.lowerBarBtnCount - 1) * SCALE(grSet.transportButtonSpacing_layout);
+			this.lowerBarBtnCount * btnSize +
+			(this.lowerBarBtnCount - 1) * SCALE(grSet.transportButtonSpacing_layout) +
+			coverExtra;
 
 		this.lowerBarTimeAreaW =
 			this.ww > 400 ?
@@ -1413,25 +2091,26 @@ class MainUI {
 		this.seekbarY           = this.getSeekbarY();
 
 		// * Right bottom corner
+		const rightTimeY = this.isRoomyLowerBar() ? Math.round(this.getRoomyControlsCenterY() - this.lowerBarTitleH * 0.5) : this.lowerBarTextStartY;
 		this.lowerBarLengthW  = gr.CalcTextWidth(`  ${grStr.length}`, grFont.lowerBarLength);
 		this.lowerBarLengthH  = this.lowerBarTitleH;
 		this.lowerBarLengthX  = this.ww - this.edgeMargin - this.lowerBarLengthW;
-		this.lowerBarLengthY  = this.lowerBarTextStartY;
+		this.lowerBarLengthY  = rightTimeY;
 
 		this.lowerBarTimeW    = gr.CalcTextWidth(`  ${grStr.time}`, grFont.lowerBarTime);
 		this.lowerBarTimeH    = this.lowerBarTitleH;
 		this.lowerBarTimeX    = this.ww - this.edgeMargin - (fb.IsPlaying && fb.PlaybackLength <= 0 ? this.lowerBarTimeW : this.lowerBarTimeW + this.lowerBarLengthW);
-		this.lowerBarTimeY    = this.lowerBarTextStartY;
+		this.lowerBarTimeY    = rightTimeY;
 
 		this.lowerBarDiscW    = gr.CalcTextWidth(`  ${grStr.disc}`, grFont.lowerBarDisc);
 		this.lowerBarDiscH    = this.lowerBarTitleH;
-		this.lowerBarDiscY    = this.lowerBarTextStartY;
+		this.lowerBarDiscY    = rightTimeY;
 		this.lowerBarDiscX    = this.lowerBarTimeX - this.lowerBarDiscW;
 
 		this.lowerBarVersionW = this.lowerBarTimeW;
 		this.lowerBarVersionH = this.lowerBarTimeH;
 		this.lowerBarVersionX = this.ww - this.edgeMargin - this.lowerBarVersionW;
-		this.lowerBarVersionY = this.lowerBarTextStartY;
+		this.lowerBarVersionY = rightTimeY;
 
 		metricsCalculated();
 	}
@@ -1625,7 +2304,8 @@ class MainUI {
 		grStr.composer = $(grTF.composer, metadb);
 
 		// * Track
-		grStr.tracknum = grSet.showVinylNums ? $(grTF.vinyl_track, metadb) : $(grTF.tracknum, metadb).trim();
+		const rawTrackNum = grSet.showVinylNums ? $(grTF.vinyl_track, metadb) : $(grTF.tracknum, metadb).trim();
+		grStr.tracknum = rawTrackNum.replace(/^(\d+)\s*\/\s*\d+(\.?)$/, (_, n, dot) => `${n.padStart(2, '0')}${dot}`);
 		grStr.title = `${$(grTF.title, metadb)} ${$(grTF.original_artist, metadb)}`;
 		grStr.titleLower = !grSet.showLowerBarTitle_layout ? '' : grSet.showLowerBarComposer_layout ? `${grStr.title} ${grStr.composer}` : `${grStr.title}`;
 
@@ -1800,6 +2480,9 @@ class MainUI {
 		if (!this.shouldInitThemeFully()) return;
 
 		grm.colorManager.adjustThemeBrightness();
+		if (this.isCoverBgOsu() && grCol.imgBlended) {
+			grm.colorStyles.adaptOsuBarColors(grCol.imgBlended);
+		}
 		this.initUIComponents('all');
 		grm.colorChameleon.afterColorUpdate();
 
@@ -2260,6 +2943,14 @@ class MainUI {
 		if (reason !== 2) {
 			this.clearPlaybackState(true);
 			this.clearCache();
+			this.osuCardImg = null;
+			this.osuCardKey = null;
+			this.osuCardTruncatedFields = [];
+			if (this.osuFramedArtImg && typeof this.osuFramedArtImg.Dispose === 'function') this.osuFramedArtImg.Dispose();
+			this.osuFramedArtImg = null;
+			this.osuFramedArtKey = null;
+			grm.colorStyles.coverBgParts = null;
+			if (grm.waveBar) grm.waveBar.pillBitmaps = null;
 			this.clearTimer();
 			grm.details.clearCache();
 			grm.details.clearTimer();
@@ -2832,7 +3523,17 @@ class MainUI {
 		const cacheActions = {
 			albumArt: () => {
 				this.albumArt = keepAlbumArt ? this.albumArt : null;
+				if (!keepAlbumArt) {
+					this.albumArtCopy = null;
+					if (grm.button) {
+						grm.button._coverPickKey = null;
+						grm.button._coverPickSrc = null;
+					}
+				}
 				this.albumArtScaled = null;
+				if (this.osuFramedArtImg && typeof this.osuFramedArtImg.Dispose === 'function') this.osuFramedArtImg.Dispose();
+				this.osuFramedArtImg = null;
+				this.osuFramedArtKey = null;
 			},
 			albumArtCache: () => {
 				grm.artCache && grm.artCache.clear();
@@ -3044,11 +3745,12 @@ class MainUI {
 		grFont.topMenuCaption = Font(grFont.fontRebornSymbols, grSet.menuFontSize_layout, 0);
 
 		// * LOWER BAR * //
-		grFont.lowerBarArtist = Font(grFont.fontLowerBarArtist, grSet.lowerBarFontSize_layout, grSet.customThemeFonts ? FontStyle.Bold : 0);
-		grFont.lowerBarTitle  = Font(grFont.fontLowerBarTitle,  grSet.lowerBarFontSize_layout, 0);
-		grFont.lowerBarDisc   = Font(grFont.fontLowerBarDisc,   grSet.lowerBarFontSize_layout, 0);
-		grFont.lowerBarTime   = Font(grFont.fontLowerBarTime,   grSet.lowerBarFontSize_layout, grSet.customThemeFonts ? FontStyle.Bold : 0);
-		grFont.lowerBarLength = Font(grFont.fontLowerBarLength, grSet.lowerBarFontSize_layout, 0);
+		const lowerBarFontSize = grSet.lowerBarFontSize_layout + (this.isRoomyLowerBar() ? 3 : 0);
+		grFont.lowerBarArtist = Font(grFont.fontLowerBarArtist, lowerBarFontSize, grSet.customThemeFonts ? FontStyle.Bold : 0);
+		grFont.lowerBarTitle  = Font(grFont.fontLowerBarTitle,  lowerBarFontSize, 0);
+		grFont.lowerBarDisc   = Font(grFont.fontLowerBarDisc,   lowerBarFontSize, 0);
+		grFont.lowerBarTime   = Font(grFont.fontLowerBarTime,   lowerBarFontSize, grSet.customThemeFonts ? FontStyle.Bold : 0);
+		grFont.lowerBarLength = Font(grFont.fontLowerBarLength, lowerBarFontSize, 0);
 		grFont.lowerBarWave   = Font(grFont.fontLowerBarWave,   grSet.lowerBarFontSize_layout - 6, grSet.customThemeFonts ? FontStyle.Bold : 0);
 
 		if (grCfg.updateHyperlink) grCfg.updateHyperlink.setFont(grFont.lowerBarTitle);
@@ -3160,6 +3862,8 @@ class MainUI {
 	 * Repaints rectangles on the seekbar for real time update.
 	 */
 	refreshSeekbar() {
+		if (!D2D) this.buildGdiScene();
+
 		const shouldForceRepaint = grSet.spinDiscArt && !this.displayLyrics;
 
 		// * Time
@@ -4334,7 +5038,7 @@ class MainUI {
 	 * @param {FbMetadbHandle} metadb - The metadb of the track.
 	 */
 	displayAlbumArtEmbedded(metadb) {
-		grm.details.discArtCover = grm.artCache.encache(this.albumArt, metadb.Path, 2);
+		grm.details.discArtCover = this.displayDetails ? grm.artCache.encache(this.albumArt, metadb.Path, 2) : null;
 		this.noArtwork = false;
 		this.noAlbumArtStub = false;
 
@@ -4382,6 +5086,7 @@ class MainUI {
 	fetchAlbumArt(metadb) {
 		this.albumArtList = [];
 		this.albumArtLoaded = false;
+		this.albumArtCopy = null; // * Never let the previous track's art copy survive into the new track
 
 		grm.debug.setDebugProfile(grm.debug.showDebugTiming || grCfg.settings.showDebugPerformanceOverlay, 'create', 'fetchAlbumArt');
 
@@ -4514,14 +5219,14 @@ class MainUI {
 		const coverImage = await gdi.LoadImageAsyncV2(window.ID, artIndex);
 		this.albumArtCorrupt = false;
 		this.albumArt = grm.artCache.encache(coverImage, artIndex);
-		grm.details.discArtCover = grm.artCache.encache(coverImage, artIndex, 2);
+		grm.details.discArtCover = this.displayDetails ? grm.artCache.encache(coverImage, artIndex, 2) : null;
 
 		if (this.newTrackFetchingArtwork) {
 			const metadb = this.initMetadb();
 			if (!this.albumArt && fb.IsPlaying && metadb) {
 				this.albumArt = utils.GetAlbumArtV2(metadb);
 				if (this.albumArt) {
-					grm.details.discArtCover = grm.artCache.encache(this.albumArt, metadb.Path, 2);
+					grm.details.discArtCover = this.displayDetails ? grm.artCache.encache(this.albumArt, metadb.Path, 2) : null;
 					this.albumArtEmbedded = true;
 				} else {
 					this.handleArtworkError('albumArt');
@@ -4589,6 +5294,7 @@ class MainUI {
 		// * Album art lyrics layouts
 		if (grSet.lyricsLayout !== 'normal' && this.displayLyrics) {
 			const size = Math.round(albumArtMaxHeight - (grSet.layout === 'default' ? this.edgeMarginBoth : 0));
+			this.albumArtCopy = null; // * Otherwise setAlbumArtScaled() would use a stale copy from a previous track
 			this.albumArtSize = { w: size, h: size };
 			return;
 		}
@@ -4661,12 +5367,59 @@ class MainUI {
 	}
 
 	/**
+	 * Fades the edges of the scaled album art that border another area (playlist, lower bar, empty space),
+	 * so the cover blends into the background behind it. Done once per scale, so drawing stays as cheap as before.
+	 * @param {GdiBitmap} img - The scaled album art, modified in place.
+	 */
+	applyCoverFade(img) {
+		if (!img) return;
+		const w = img.Width;
+		const h = img.Height;
+		const { x, y } = this.albumArtSize;
+		const near = SCALE(6);
+
+		const fadeRight  = x + w < this.ww - near;                       // * e.g. the playlist on the right
+		const fadeLeft   = x > near;                                     // * art not touching the window's left edge
+		const fadeBottom = y + h < this.wh - near;                       // * the lower bar
+		const fadeTop    = y > this.topMenuHeight + near;                // * art not touching the top menu
+		if (!fadeRight && !fadeLeft && !fadeBottom && !fadeTop) return;
+
+		// * Mask: black keeps the image, white hides it. Gradients go from transparent to white,
+		// * so overlapping corners fade out smoothly instead of overwriting each other.
+		const mask = gdi.CreateImage(w, h);
+		const g = mask.GetGraphics();
+		g.FillSolidRect(0, 0, w, h, 0xff000000);
+		const clear = 0x00ffffff;
+		const white = 0xffffffff;
+		const sideW = Math.round(w * 0.3);
+		const sideH = Math.round(h * 0.22);
+		// * Two stacked gradients per side give a softer, eased falloff than one linear ramp
+		const ramp = (rx, ry, rw, rh, angle) => {
+			g.FillGradRect(rx, ry, rw, rh, angle, clear, white, 1);
+			g.FillGradRect(rx, ry, rw, rh, angle, clear, 0x66ffffff, 1);
+		};
+		if (fadeRight)  ramp(w - sideW, 0, sideW + 1, h, 0);
+		if (fadeLeft)   ramp(0, 0, sideW + 1, h, 180);
+		if (fadeBottom) ramp(0, h - sideH, w, sideH + 1, 90);
+		if (fadeTop)    ramp(0, 0, w, sideH + 1, 270);
+		mask.ReleaseGraphics(g);
+
+		img.ApplyMask(mask);
+		if (typeof mask.Dispose === 'function') mask.Dispose();
+	}
+
+	/**
 	 * Scales album art to a global size, handling potential errors.
+	 * @param {boolean} [force] - Build even when osu! mode currently hides the left album art.
 	 * @throws Logs an error if the scaling operation fails.
 	 */
-	setAlbumArtScaled() {
+	setAlbumArtScaled(force = false) {
 		if (this.albumArtScaled) {
 			this.albumArtScaled = null;
+		}
+		// * Skip building the large scaled bitmap + fade mask when osu! mode uses either the info card or framed showcase art
+		if (!force && this.isCoverBgOsu() && !this.displayDetails && !this.displayLyrics && grSet.layout === 'default') {
+			return;
 		}
 
 		try {
@@ -4680,6 +5433,10 @@ class MainUI {
 
 			// * 2. Create final image at exact target size
 			this.albumArtScaled = albumArtScaled.Clone(2, 2, this.albumArtSize.w, this.albumArtSize.h);
+			if (albumArtScaled && typeof albumArtScaled.Dispose === 'function') albumArtScaled.Dispose();
+
+			// * 3. Cover fade: soften the edges that meet other panels so the cover melts into the background
+			if (grSet.styleCoverFade) this.applyCoverFade(this.albumArtScaled);
 		}
 		catch (e) {
 			this.handleArtworkError('albumArt');
@@ -4769,32 +5526,75 @@ class MainUI {
 	}
 
 	/**
-	 * Handles the lower bar artist/tite tooltip. If a tooltip is ready, it displays and then clears it.
+	 * Returns the full text of a truncated field in the osu! info card or lower bar ONLY when the mouse
+	 * is directly over that exact field's bounding box (returns '' otherwise).
+	 * @param {number} x - The mouse x-coordinate.
+	 * @param {number} y - The mouse y-coordinate.
+	 * @returns {string} The truncated field's full text, or ''.
+	 */
+	getTruncatedFieldTooltipAt(x, y) {
+		// * 1. Top-left osu! info card truncated fields (title, artist, album)
+		if (this.isOsuInfoCardVisible() && this.osuCardTruncatedFields && this.osuCardTruncatedFields.length) {
+			for (const f of this.osuCardTruncatedFields) {
+				if (x >= f.x && x <= f.x + f.w && y >= f.y && y <= f.y + f.h) {
+					return f.text;
+				}
+			}
+			return '';
+		}
+
+		// * 2. Lower bar truncated fields (artist, title) — only when bottom-left text is visible
+		if (this.isOsuInfoCardVisible() || (!fb.IsPlaying && !grSet.panelBrowseMode)) return '';
+
+		if (grSet.showLowerBarArtist_layout && grStr.artistLower && (this.lowerBarOneLine || this.lowerBarTwoLines && grSet.layout === 'default')) {
+			const availW = Math.max(0, this.lowerBarAvailableW - this.lowerBarFlagW);
+			const rawW = Math.max(0, this.lowerBarArtistW - this.lowerBarFlagW);
+			const drawnW = Math.min(availW, rawW);
+			if (rawW > availW + 1 && x >= this.lowerBarArtistX && x <= this.lowerBarArtistX + drawnW &&
+				y >= this.lowerBarArtistY && y <= this.lowerBarArtistY + this.lowerBarArtistH) {
+				return grStr.artistLower;
+			}
+		}
+
+		if (grSet.showLowerBarTitle_layout && grStr.titleLower) {
+			const availW = this.lowerBarTwoLines
+				? Math.max(0, this.lowerBarAvailableW - this.lowerBarTrackNumW)
+				: Math.max(0, this.lowerBarAvailableW - (this.lowerBarTitleX - this.seekbarX));
+			const rawW = Math.max(0, this.lowerBarTitleW - this.lowerBarTrackNumW);
+			const drawnW = Math.min(availW, rawW);
+			const isTrunc = rawW > availW + 1 || (grSet.layout !== 'default' && grSet.showLowerBarArtist_layout && this.lowerBarTwoLines);
+			if (isTrunc && x >= this.lowerBarTitleX && x <= this.lowerBarTitleX + drawnW &&
+				y >= this.lowerBarTitleY && y <= this.lowerBarTitleY + this.lowerBarTitleH) {
+				return grStr.tracknum === '' ? grStr.titleLower : `${grStr.tracknum} ${grStr.titleLower}`;
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * Handles the lower bar / osu! info card field-exact truncated text tooltip.
+	 * Shows the full text if and only if the cursor is directly over a truncated field.
 	 * @param {number} x - The x-coordinate.
 	 * @param {number} y - The y-coordinate.
-	 * @param {boolean} clear - Clears the lower bar tooltip.
+	 * @param {boolean} [clear] - Forces clearing the active tooltip.
 	 */
 	handleLowerBarTooltip(x, y, clear) {
-		const artistOverflow = this.lowerBarArtistW > this.lowerBarAvailableW;
-		const titleOverflow = this.lowerBarTitleW > this.lowerBarAvailableW;
-		const twoLinesOverflow = grSet.showLowerBarArtist_layout && grSet.showLowerBarTitle_layout && this.lowerBarTwoLines;
+		const tooltip = clear ? '' : this.getTruncatedFieldTooltipAt(x, y);
 
-		const showTooltip_default = grSet.layout === 'default' &&
-			(grSet.showLowerBarArtist_layout && artistOverflow || grSet.showLowerBarTitle_layout && titleOverflow);
-
-		const showTooltip_artwork_compact = grSet.layout !== 'default' &&
-			(grSet.showLowerBarArtist_layout && artistOverflow || grSet.showLowerBarTitle_layout && titleOverflow || twoLinesOverflow);
-
-		const tooltip = showTooltip_default ? this.getLowerBarTooltip('default') :
-				showTooltip_artwork_compact ? this.getLowerBarTooltip('artwork_compact') : '';
-
-		if (tooltip.length && !clear) { // * Display tooltip
-			const offset = SCALE(30);
+		if (tooltip.length) { // * Display tooltip
+			const wasEmpty = !this.lowerBarTooltipText;
 			this.lowerBarTooltipText = tooltip;
 			grm.ttip.showDelayed(this.lowerBarTooltipText);
-			this.repaintStyledTooltips(this.styledToolTipX - offset * 2, this.styledToolTipY - offset, this.styledToolTipW + offset * 4, this.styledToolTipH + offset * 2);
-		} else { // * Clear tooltip
+			if (wasEmpty || this.styledToolTipW <= 0) {
+				window.Repaint();
+			} else {
+				const offset = SCALE(30);
+				this.repaintStyledTooltips(this.styledToolTipX - offset * 2, this.styledToolTipY - offset, this.styledToolTipW + offset * 4, this.styledToolTipH + offset * 2);
+			}
+		} else if (this.lowerBarTooltipText) { // * Clear tooltip
 			this.lowerBarTooltipText = '';
+			this.styledTooltipText = '';
 			grm.ttip.stop();
 			window.Repaint();
 		}

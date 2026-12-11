@@ -86,9 +86,10 @@ class PlaylistContent extends BaseListRowContent {
 			if (!Array.isArray(sub_items) || sub_items.length === 0) {
 				return null;
 			}
+			const headerRows = isHeader ? Math.round(sub_items[0].h / row_h) : 1;
 			for (let i = 0, len = sub_items.length; i < len; ++i) {
 				const item = sub_items[i];
-				const itemHeightInRows = isHeader ? Math.round(item.h / row_h) : 1;
+				const itemHeightInRows = isHeader ? headerRows : 1;
 
 				if (cur_row + itemHeightInRows > row_shift) {
 					item.set_x(set_x);
@@ -99,8 +100,23 @@ class PlaylistContent extends BaseListRowContent {
 				cur_row += itemHeightInRows;
 
 				if (isHeader && !item.is_collapsed) {
-					const result = _iterate_level(item.sub_items, true);
-					if (result) return result;
+					const children = item.sub_items;
+					const childLen = children ? children.length : 0;
+					if (childLen > 0) {
+						if (!(children[0] instanceof PlaylistBaseHeader)) {
+							// Flat rows under this header: O(1) skip or O(1) direct index
+							if (cur_row + childLen > row_shift) {
+								const row = children[row_shift - cur_row];
+								row.set_x(set_x);
+								row.set_y(start_y);
+								return row;
+							}
+							cur_row += childLen;
+						} else {
+							const result = _iterate_level(children, true);
+							if (result) return result;
+						}
+					}
 				}
 			}
 

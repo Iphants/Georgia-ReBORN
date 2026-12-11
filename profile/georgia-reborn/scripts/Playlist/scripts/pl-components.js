@@ -576,6 +576,293 @@ class PlaylistBatchProcessor {
 }
 
 
+/////////////////////////////////////////
+// * PLAYLIST THUMBNAIL DISK CACHE * //
+/////////////////////////////////////////
+/**
+ * Persistent disk cache for playlist header thumbnails and cropped osu! card backgrounds.
+ * Stores the already resized header art as small JPEGs, so after a restart the headers load a tiny file
+ * instead of extracting and resizing the embedded cover from every audio file again.
+ * Cleared by "Refresh playlist" (F5).
+ */
+const PlaylistThumbDiskCache = {
+	folder: `${fb.ProfilePath}georgia-reborn\\cache\\playlist-thumbs\\`,
+	ready: null,
+
+	/** @returns {boolean} True when the cache folder exists or could be created (checked once). */
+	ensureFolder() {
+		if (this.ready === null) {
+			try {
+				this.ready = IsFolder(this.folder) || (CreateFolder(this.folder) !== false && IsFolder(this.folder));
+			} catch (e) {
+				this.ready = false;
+			}
+		}
+		return this.ready;
+	},
+
+	/**
+	 * Turns a text into a short file name.
+	 * @param {string} str - The text to hash.
+	 * @returns {string} 16 hex characters.
+	 */
+	hash(str) { // Two independent 32-bit FNV-1a hashes -> 16 hex chars, collisions are practically impossible here
+		let h1 = 0x811c9dc5;
+		let h2 = 0x01000193 ^ str.length;
+		for (let i = 0; i < str.length; i++) {
+			const c = str.charCodeAt(i);
+			h1 = Math.imul(h1 ^ c, 0x01000193);
+			h2 = Math.imul(h2 ^ c, 0x5bd1e995);
+		}
+		return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+	},
+
+	/**
+	 * Gets the disk cache path of a header thumbnail.
+	 * @param {FbMetadbHandle} metadb - The track the thumbnail is taken from.
+	 * @param {number} size - The header art size.
+	 * @returns {string} The JPEG file path, or empty string if the cache folder is unavailable.
+	 */
+	pathFor(metadb, size) {
+		if (!metadb || !size || !this.ensureFolder()) return '';
+		return `${this.folder}${this.hash(metadb.Path)}_${size}.jpg`;
+	},
+
+	/**
+	 * Gets the disk cache path for a cropped osu! card background band so subsequent loads
+	 * decode a small JPEG of just the visible band (usually under 200 KB) instead of the full-resolution embedded cover (16-36 MB).
+	 * @param {string} key - The osu! card bg cache key (album, size, crop position).
+	 * @returns {string} The JPEG file path, or empty string if cache folder is unavailable.
+	 */
+	osuBandPathFor(key) {
+		if (!key || !this.ensureFolder()) return '';
+		return `${this.folder}osu_${this.hash(key)}.jpg`;
+	},
+
+	/**
+	 * Loads a cached thumbnail synchronously. Thumbnails are tiny (header art size), so decoding one
+	 * takes about a millisecond, which lets headers show their art on the very first paint instead of "LOADING".
+	 * Each header only does this once; afterwards the image lives in the memory cache.
+	 * @param {FbMetadbHandle} metadb - The track the thumbnail is taken from.
+	 * @param {number} size - The header art size.
+	 * @returns {GdiBitmap|null} The thumbnail, or null when it is not cached yet.
+	 */
+	loadSync(metadb, size) {
+		const path = this.pathFor(metadb, size);
+		if (!path || !IsFile(path)) return null;
+		try {
+			return gdi.Image(path) || null;
+		} catch (e) {
+			return null;
+		}
+	},
+
+	/**
+	 * Creates a header thumbnail exactly like PlaylistHeader.assign_art() does (same size and quality).
+	 * @param {GdiBitmap} image - The full size album art.
+	 * @param {number} maxSize - The header art size.
+	 * @returns {GdiBitmap|null} The thumbnail.
+	 */
+	makeThumb(image, maxSize) {
+		if ((image.Height === maxSize && image.Width <= maxSize) || (image.Height <= maxSize && image.Width === maxSize)) {
+			return image;
+		}
+		const ratio = image.Height / image.Width;
+		let h = maxSize;
+		let w = maxSize;
+		if (image.Height > image.Width) {
+			w = Math.round(h / ratio);
+		} else {
+			h = Math.round(w * ratio);
+		}
+		try {
+			return image.Resize(w, h, InterpolationMode.HighQualityBicubic);
+		} catch (e) {
+			return null;
+		}
+	},
+
+	/**
+	 * Saves an image as JPEG. Failures are ignored: the image is simply created again next time.
+	 * @param {GdiBitmap} image - The image to save.
+	 * @param {string} path - The file path, see pathFor() and osuBandPathFor().
+	 */
+	save(image, path) {
+		try {
+			image.SaveAs(path, 'image/jpeg');
+		} catch (e) {}
+	},
+
+	/** Deletes all cached images, both header thumbnails and osu! card backgrounds. */
+	clear() {
+		try {
+			if (!IsFolder(this.folder)) return;
+			for (const file of utils.Glob(`${this.folder}*.jpg`)) {
+				try { fso.DeleteFile(file, true); } catch (e) {}
+			}
+		} catch (e) {}
+	}
+};
+
+
+/////////////////////////////////////////
+// * PLAYLIST THUMBNAIL PREFETCHER * //
+/////////////////////////////////////////
+/**
+ * Background prefetcher for playlist header thumbnails.
+ * Walks the headers of the active playlist and creates the disk thumbnail of every album that does not
+ * have one yet, one album at a time. It waits while the user scrolls or interacts with the playlist,
+ * so the UI and playback are not disturbed. Once done, every header can show its art instantly.
+ * Restarts on playlist switch/refresh; already cached albums are only checked (one IsFile per album).
+ *
+ * How it runs: start() schedules the first _step(). Each step handles at most one uncached album and schedules the next
+ * one. start() and stop() increase `generation`, and steps that belong to an older generation end themselves.
+ */
+const PlaylistThumbPrefetcher = {
+	generation: 0,
+	timer: null,
+	cursor: 0,
+	processed: new Set(),
+	lastActivity: 0,
+	stats: { saved: 0, cached: 0, noArt: 0 },
+	startTime: 0,
+
+	IDLE_BEFORE_WORK_MS: 1500, // Required quiet time after the last scroll/interaction
+	DELAY_BETWEEN_ALBUMS_MS: 300, // Gentle pace so background decoding doesn't pile up full-res covers in RAM
+	MEMORY_PAUSE_BYTES: 320 * 1024 * 1024, // Pause prefetch while JSplitter memory is above 320 MB
+	CHECKS_PER_STEP: 60, // Max cached headers skipped per step, keeps each step short
+
+	/** Tells the prefetcher that the user is scrolling or using the playlist, so it waits. */
+	notifyActivity() {
+		this.lastActivity = Date.now();
+	},
+
+	/** (Re)starts from the first header of the active playlist. */
+	start() {
+		this.stop();
+		if (!plSet.show_album_art || plSet.use_compact_header || !PlaylistThumbDiskCache.ensureFolder()) return;
+
+		this.cursor = 0;
+		this.processed = new Set();
+		this.stats = { saved: 0, cached: 0, noArt: 0 };
+		this.startTime = Date.now();
+		this._schedule(3000); // Let startup and the first visible headers finish first
+	},
+
+	/** Stops the prefetcher. A cover that is still loading is ignored when it arrives. */
+	stop() {
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = null;
+		this.generation++;
+	},
+
+	/**
+	 * Runs the next step after a delay, unless the prefetcher was stopped or restarted meanwhile.
+	 * @param {number} delay - The delay in ms.
+	 * @private
+	 */
+	_schedule(delay) {
+		const gen = this.generation;
+		this.timer = setTimeout(() => {
+			this.timer = null;
+			if (gen === this.generation) this._step(gen);
+		}, delay);
+	},
+
+	/**
+	 * @returns {Array} The top-level items of the active playlist, or an empty array.
+	 * @private
+	 */
+	_headers() {
+		return (pl.playlist && pl.playlist.cnt && pl.playlist.cnt.sub_items) || [];
+	},
+
+	/**
+	 * Moves the cursor to the next header that was not handled yet.
+	 * @returns {{item: PlaylistHeader, metadb: FbMetadbHandle, key: string}|null} The header, or null at the end of the list.
+	 * @private
+	 */
+	_nextHeader() {
+		const headers = this._headers();
+		while (this.cursor < headers.length) {
+			const item = headers[this.cursor++];
+			if (!(item instanceof PlaylistHeader)) continue;
+			const row = item.get_first_row();
+			if (!row || !row.metadb) continue;
+			const key = row.metadb.Path;
+			if (this.processed.has(key)) continue;
+			this.processed.add(key);
+			return { item, metadb: row.metadb, key };
+		}
+		return null;
+	},
+
+	/**
+	 * Does one step: waits while the user is active or memory is high, otherwise skips cached albums
+	 * and creates the thumbnail of the next uncached one.
+	 * @param {number} gen - The generation this step belongs to.
+	 * @private
+	 */
+	_step(gen) {
+		if (Date.now() - this.lastActivity < this.IDLE_BEFORE_WORK_MS) {
+			this._schedule(750);
+			return;
+		}
+		if (window.JsMemoryStats && window.JsMemoryStats.MemoryUsage > this.MEMORY_PAUSE_BYTES) {
+			this._schedule(2000);
+			return;
+		}
+
+		let target = null;
+		for (let i = 0; i < this.CHECKS_PER_STEP && !target; i++) {
+			const next = this._nextHeader();
+			if (!next) break;
+			const diskPath = PlaylistThumbDiskCache.pathFor(next.metadb, next.item.art_max_size);
+			if (!diskPath) return; // Cache folder unavailable
+			if (IsFile(diskPath) || pl.thumbnail_list.has(next.key)) { // Already cached, or a visible header is loading it
+				this.stats.cached++;
+				continue;
+			}
+			target = { ...next, diskPath };
+		}
+
+		if (!target) {
+			if (this.cursor < this._headers().length) { // Only cached albums in this chunk, continue right away
+				this._schedule(10);
+				return;
+			}
+			const batch = pl.playlist && pl.playlist.batch_processor;
+			if (batch && !batch.batchProcessComplete) { // Headers are still being created in batches
+				this._schedule(2000);
+				return;
+			}
+			console.log(`Playlist => thumbnail prefetch done: ${this.stats.saved} created, ${this.stats.cached} already cached, ${this.stats.noArt} without art (${Math.round((Date.now() - this.startTime) / 1000)}s)`);
+			return;
+		}
+
+		const done = () => {
+			if (gen === this.generation) this._schedule(this.DELAY_BETWEEN_ALBUMS_MS);
+		};
+
+		utils.GetAlbumArtAsyncV2(window.ID, target.metadb, AlbumArtId.Front).then(artResult => {
+			if (gen !== this.generation) return;
+			const image = artResult && artResult.image;
+			const thumb = image && PlaylistThumbDiskCache.makeThumb(image, target.item.art_max_size);
+			if (thumb) {
+				PlaylistThumbDiskCache.save(thumb, target.diskPath);
+				this.stats.saved++;
+			} else {
+				this.stats.noArt++;
+			}
+			if (thumb && thumb !== image && typeof thumb.Dispose === 'function') thumb.Dispose();
+			if (image && typeof image.Dispose === 'function') image.Dispose();
+			try { if (artResult) artResult.image = null; } catch (e) {}
+			done();
+		}).catch(done);
+	}
+};
+
+
 ////////////////////////
 // * PLAYLIST IMAGE * //
 ////////////////////////
@@ -588,7 +875,7 @@ class PlaylistImage {
 	 * Creates the `PlaylistImage` instance.
 	 * @param {number} [debounceTime] - The number of milliseconds to delay the getHeaderArtwork call after the last invocation.
 	 */
-	constructor(debounceTime = 500) {
+	constructor(debounceTime = 120) { // Short, so art starts loading soon after scrolling stops
 		/** @private @type {number} */
 		this.debounceTime = debounceTime;
 		/** @private @type {Function} */
@@ -624,6 +911,7 @@ class PlaylistImage {
 	 * @param {Array<PlaylistHeader>} items - The array of PlaylistHeader objects for which album art needs to be fetched.
 	 */
 	getAlbumArt(items) {
+		PlaylistThumbPrefetcher.notifyActivity(); // Called on scroll/content change: background prefetch waits
 		if (!plSet.show_album_art || plSet.use_compact_header) {
 			return;
 		}
@@ -649,15 +937,41 @@ class PlaylistImage {
 			if (cached_art) {
 				item.assign_art(cached_art);
 				item.repaint();
+				continue;
 			}
-			else if (!pl.thumbnail_list.has(metadb)) {
-				pl.thumbnail_list.add(metadb);
-				utils.GetAlbumArtAsyncV2(window.ID, metadb, AlbumArtId.Front).then((artResult) => {
-					if (!item.is_art_loaded()) {
-						item.assign_art(artResult.image);
-						item.repaint();
-					}
-				});
+
+			// Track in-flight requests by path and release them when done (see finish() below),
+			// otherwise a header rebuilt after a refresh could stay on LOADING.
+			const requestKey = metadb.Path;
+			if (pl.thumbnail_list.has(requestKey)) continue;
+			pl.thumbnail_list.add(requestKey);
+
+			const diskPath = PlaylistThumbDiskCache.pathFor(metadb, item.art_max_size);
+
+			const finish = (image, fromDisk) => {
+				pl.thumbnail_list.delete(requestKey);
+				if (!item.is_art_loaded()) {
+					item.assign_art(image || null);
+				}
+				// Persist the already resized thumbnail so the next start skips extracting it from the audio file
+				if (!fromDisk && image && diskPath && item.art) {
+					PlaylistThumbDiskCache.save(item.art, diskPath);
+				}
+				item.repaint();
+			};
+
+			const loadFromTrack = () => {
+				utils.GetAlbumArtAsyncV2(window.ID, metadb, AlbumArtId.Front)
+					.then(artResult => finish(artResult && artResult.image, false))
+					.catch(() => finish(null, false));
+			};
+
+			if (diskPath && IsFile(diskPath)) {
+				gdi.LoadImageAsyncV2(window.ID, diskPath)
+					.then(img => (img ? finish(img, true) : loadFromTrack()))
+					.catch(loadFromTrack);
+			} else {
+				loadFromTrack();
 			}
 		}
 	}
@@ -735,6 +1049,7 @@ class PlaylistImageCache {
 	clear() {
 		this.cache.clear();
 		this.queue.clear();
+		PlaylistThumbDiskCache.clear(); // "Refresh playlist" (F5) also rebuilds the disk thumbnails
 	}
 
 	/**
@@ -844,6 +1159,8 @@ class PlaylistScrollbar {
 		this.timer_stop_y = -1;
 		/** @private @type {number} */
 		this.smoothScrollTimer = null;
+		/** @public @type {number} */
+		this.lastScrollTime = 0;
 
 		// * Helpers
 		/**
@@ -856,13 +1173,35 @@ class PlaylistScrollbar {
 		this.easeOut = (x) => 1 - (1 - x) ** 3;
 
 		/**
-		 * Scrolls to the specified scroll position throttled.
+		 * Scrolls to the specified scroll position with adaptive throttling.
 		 * @type {Function}
 		 * @private
 		 */
-		this.throttled_scroll_to = Throttle(() => {
+		let lastDragScroll = 0;
+		let dragScrollTimer = null;
+		const doDragScroll = () => {
+			lastDragScroll = Date.now();
 			this.smooth_scroll_to((this.throttled_scroll_y - this.btn_h) / this.drag_distance_per_row);
-		}, 1000 / 60);
+		};
+		this.throttled_scroll_to = () => {
+			const interval = (typeof grm !== 'undefined' && grm.display && grm.display.getFrameInterval)
+				? grm.display.getFrameInterval()
+				: (1000 / 60);
+			const elapsed = Date.now() - lastDragScroll;
+			if (elapsed >= interval) {
+				if (dragScrollTimer) {
+					clearTimeout(dragScrollTimer);
+					dragScrollTimer = null;
+				}
+				doDragScroll();
+			}
+			else if (!dragScrollTimer) {
+				dragScrollTimer = setTimeout(() => {
+					dragScrollTimer = null;
+					doDragScroll();
+				}, Math.max(1, Math.ceil(interval - elapsed)));
+			}
+		};
 
 		this._create_scrollbar_images();
 	}
@@ -1476,6 +1815,15 @@ class PlaylistScrollbar {
 	}
 
 	/**
+	 * Whether the scrollbar is currently animating, being dragged, or scrolled very recently.
+	 * Used to defer heavy cover decoding until scrolling settles.
+	 * @returns {boolean}
+	 */
+	isScrolling() {
+		return Boolean(this.smoothScrollTimer || this.b_is_dragging || (Date.now() - this.lastScrollTime) < 110);
+	}
+
+	/**
 	 * Stops the scrollbar scroll and clears the timer.
 	 */
 	stopScrolling() {
@@ -1484,7 +1832,9 @@ class PlaylistScrollbar {
 	}
 
 	/**
-	 * Scrolls to desired row over grSet.playlistWheelScrollDuration (400ms default).
+	 * Scrolls to desired row over grSet.playlistWheelScrollDuration (400ms default) using time-based
+	 * high-refresh stepping (up to the monitor's refresh rate) so the animation stays smooth on high-refresh monitors without
+	 * changing scroll speed on 60Hz displays.
 	 * Can be called repeatedly (during wheel or holding down arrows) to update the desired position.
 	 * @param {number} newPosition - The new row position to scroll to.
 	 */
@@ -1500,37 +1850,54 @@ class PlaylistScrollbar {
 
 		const startPos = this.scroll;
 		const totalDistance = endPos - startPos;
-		const scrollDuration = grSet.playlistWheelScrollDuration / 10;
-		let animationProgress = 0; // Percent of animation completion: 0 (startPos) - 100 (endPos)
+		const totalDuration = Math.max(60, grSet.playlistWheelScrollDuration || 400);
+		const getFrameDelay = () => (typeof grm !== 'undefined' && grm.display && grm.display.getTimerDelay)
+			? grm.display.getTimerDelay()
+			: 16;
+		const startTime = Date.now() - getFrameDelay(); // Immediate first step with zero wheel lag
+		let lastPaintSeq = -1;
+		let lastStepTime = 0;
 
 		/**
-		 * Performs a single step in a smooth scrolling animation and schedules subsequent steps.
-		 * Continues until the target position is reached or the animation ends.
+		 * Performs a single time-based step in the smooth scrolling animation and schedules the next step.
 		 * @private
 		 */
 		const _scrollStep = () => {
-			animationProgress += 8;
-			const newVal = startPos + this.easeOut(animationProgress / 100) * totalDistance;
+			const now = Date.now();
+			const curPaintSeq = (typeof grm !== 'undefined' && grm.display && grm.display.paintSeq) || 0;
+			const elapsed = now - startTime;
+			const t = Math.min(1, elapsed / totalDuration);
+
+			// Yield briefly if the previous frame has not painted yet (prevents UI-thread saturation under heavy load)
+			if (t < 1 && lastPaintSeq !== -1 && curPaintSeq === lastPaintSeq && (now - lastStepTime) < 60) {
+				this.smoothScrollTimer = setTimeout(_scrollStep, Math.min(16, getFrameDelay()));
+				return;
+			}
+
+			const newVal = startPos + this.easeOut(t) * totalDistance;
 
 			const isEnding =
-				Math.abs(endPos - newVal) < 0.1
-				||
-				totalDistance > 0 && newVal >= endPos
-				||
-				totalDistance < 0 && newVal <= endPos;
+				t >= 1
+				|| Math.abs(endPos - newVal) < 0.005
+				|| (totalDistance > 0 && newVal >= endPos)
+				|| (totalDistance < 0 && newVal <= endPos);
 
-			const scrollPos = isEnding ? endPos : Math.round(newVal * 100) / 100;
+			const scrollPos = isEnding ? endPos : newVal;
 
+			const prevScroll = this.scroll;
 			this.scroll_to(scrollPos, false);
+			if (this.scroll !== prevScroll) {
+				lastPaintSeq = curPaintSeq;
+				lastStepTime = now;
+			}
 
 			if (isEnding) {
-				animationProgress = 100;
 				this.desiredScrollPosition = endPos;
 				this.stopScrolling();
 				return;
 			}
 
-			this.smoothScrollTimer = setTimeout(_scrollStep, scrollDuration);
+			this.smoothScrollTimer = setTimeout(_scrollStep, getFrameDelay());
 		};
 
 		_scrollStep();
@@ -1547,6 +1914,7 @@ class PlaylistScrollbar {
 		if (clampedPos === this.scroll) return;
 
 		this.scroll = invalidPos ? 0 : clampedPos;
+		if (!scroll_wo_redraw) this.lastScrollTime = Date.now();
 		this.thumb_y = this.btn_h + this.scroll * this.scrollbar_travel / this.scrollable_lines;
 		this.sb_parts.thumb.y = this.y + this.thumb_y;
 
@@ -2077,6 +2445,7 @@ class PlaylistRating {
 	 */
 	draw(gr) {
 		const cur_rating = this.get_rating();
+		if (!cur_rating && !grSet.showPlaylistRatingGrid) return;
 		let cur_rating_x = this.x;
 		const { y } = this;
 
@@ -2245,7 +2614,10 @@ class PlaylistRating {
 	 * @returns {number|null} The rating of the current track, or null if no rating.
 	 */
 	get_rating() {
-		const trackId = $('%artist% - %album% - %title%', this.metadb) || this.metadb.RawPath;
+		if (this._trackId === undefined) {
+			this._trackId = $('%artist% - %album% - %title%', this.metadb) || this.metadb.RawPath;
+		}
+		const trackId = this._trackId;
 		let rating = pl.track_ratings.get(trackId);
 
 		if (rating === undefined) {
@@ -2272,6 +2644,7 @@ class PlaylistRating {
 	 */
 	reset_queried_data() {
 		this.rating = undefined;
+		this._trackId = undefined;
 	}
 	// #endregion
 }

@@ -188,6 +188,7 @@ class BioUserInterface {
 	}
 
 	draw(gr) {
+		if (typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu()) return; // * osu mode: drawBackgrounds already rendered the duotone backdrop + frost layer
 		if (this.style.bg) gr.FillSolidRect(this.x - bioSet.borL, this.y, bio.panel.w + bioSet.borR, bio.panel.h, this.col.bg);
 		if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) {
 			gr.FillSolidRect(0, 0, grSet.layout === 'artwork' || grSet.biographyLayout === 'full' ? grm.ui.ww : grSet.panelWidthAuto ? grm.ui.albumArtSize.x + grm.ui.albumArtSize.w : grm.ui.ww * 0.5, grm.ui.topMenuHeight, grCol.bg); // Hide alpha overlapping at the top

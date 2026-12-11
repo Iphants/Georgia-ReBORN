@@ -277,6 +277,7 @@ class Details {
 		if (!fb.IsPlaying && !grSet.panelBrowseMode || !grm.ui.displayDetails) {
 			return;
 		}
+		if (grm.ui.isCoverBgOsu()) return; // * osu mode: drawBackgrounds already rendered the duotone backdrop + frost layer
 
 		gr.SetTextRenderingHint(TextRenderingHint.AntiAliasGridFit);
 		gr.SetSmoothingMode(SmoothingMode.None);
@@ -438,7 +439,7 @@ class Details {
 		// * Apply better anti-aliasing on smaller font sizes in HD res
 		gr.SetTextRenderingHint(!RES._4K && (grSet.gridArtistFontSize_layout < 18 || grSet.displayScale < 100) ? TextRenderingHint.ClearTypeGridFit : TextRenderingHint.AntiAliasGridFit);
 
-		const artistColor = ['white', 'black', 'reborn', 'random'].includes(grSet.theme) ? grCol.detailsText : grSet.theme === 'cream' ? pl.col.header_artist_normal : pl.col.header_artist_playing;
+		const artistColor = grm.ui.isCoverBgOsu() || ['white', 'black', 'reborn', 'random'].includes(grSet.theme) ? grCol.detailsText : grSet.theme === 'cream' ? pl.col.header_artist_normal : pl.col.header_artist_playing;
 		DrawString(gr, grm.ui.getFormattedString('gridArtist'), grFont.gridArtist, artistColor,	this.gridMarginLeft, Math.round(this.gridTop), this.gridContentWidth, this.gridArtistNumLinesHeight, Stringformat.Trim_Ellipsis_Char);
 
 		// * Artist country flags
@@ -1902,6 +1903,40 @@ class Details {
 	}
 
 	/**
+	 * Prepares an embedded "Disc" picture for use as disc art.
+	 * - Downscales it to the disc art max resolution, so masking, combining and every rotation frame
+	 *   work on a 1000-1500px image instead of a full-resolution embedded picture.
+	 * - Applies a round CD-shaped mask (outer circle + small center hole). Many digital releases embed the
+	 *   square front cover with the "Disc" picture type, which otherwise spins as a square.
+	 *   Real disc art is already round with transparent corners, so the mask does not change it visibly.
+	 * @param {GdiBitmap} img - The embedded disc picture.
+	 * @returns {GdiBitmap} The prepared disc art image, or the original image on failure.
+	 */
+	prepareEmbeddedDiscArt(img) {
+		try {
+			const maxRes = grm.artCache.discArtImgMaxRes || 1200;
+			const size = Math.max(1, Math.min(maxRes, Math.max(img.Width, img.Height)));
+			const disc = img.Resize(size, size, InterpolationMode.HighQualityBilinear);
+
+			const holeSize = Math.round(size * 0.08);
+			const holeXY = Math.round((size - holeSize) * 0.5);
+			const mask = GDI(size, size, true, g => {
+				g.SetSmoothingMode(SmoothingMode.AntiAlias);
+				g.FillSolidRect(0, 0, size, size, RGB(255, 255, 255));        // Hidden: corners
+				g.FillEllipse(0, 0, size - 1, size - 1, RGB(0, 0, 0));          // Visible: disc
+				g.FillEllipse(holeXY, holeXY, holeSize, holeSize, RGB(255, 255, 255)); // Hidden: center hole
+			});
+
+			disc.ApplyMask(mask);
+			return disc;
+		}
+		catch (e) {
+			console.log('\n>>> Error => prepareEmbeddedDiscArt failed, using original image\n');
+			return img;
+		}
+	}
+
+	/**
 	 * Attempts to load the embedded "Disc" album art picture (`AlbumArtId.Disc`) directly from the track's tags
 	 * and use it as the active disc art, bypassing the generic CD/vinyl stub fallback.
 	 * @param {FbMetadbHandle} metadb - The metadb of the track.
@@ -1921,9 +1956,11 @@ class Details {
 			return true;
 		}
 
-		const embeddedDiscArt = utils.GetAlbumArtV2(metadb, AlbumArtId.Disc);
+		const embeddedDiscArtRaw = utils.GetAlbumArtV2(metadb, AlbumArtId.Disc, false);
 
-		if (!embeddedDiscArt) return false;
+		if (!embeddedDiscArtRaw) return false;
+
+		const embeddedDiscArt = this.prepareEmbeddedDiscArt(embeddedDiscArtRaw);
 
 		this.disposeDiscArt(this.discArt); // Delay disposal so we don't get flashing
 		this.discArt = grm.artCache.encache(embeddedDiscArt, metadb.Path, cacheType);
@@ -1955,8 +1992,11 @@ class Details {
 	 * Repaints the disc art area to only cover the necessary region based on album art opacity settings and disc art layering.
 	 */
 	repaintDiscArt() {
+		// * osu mode hides the album art, so the part of the disc it normally covers is visible and must be repainted too
+		// * (otherwise that part keeps stale rotation frames, showing as vertical streaks)
+		const albumArtHidden = grm.ui.isCoverBgOsu && grm.ui.isCoverBgOsu() && !grSet.styleCoverBgOsuShowArt;
 		const discArtLeftEdge = (
-			grSet.detailsAlbumArtOpacity !== 255 || grSet.detailsAlbumArtDiscAreaOpacity !== 255 || grSet.discArtOnTop
+			albumArtHidden || grSet.detailsAlbumArtOpacity !== 255 || grSet.detailsAlbumArtDiscAreaOpacity !== 255 || grSet.discArtOnTop
 		) ? this.discArtSize.x : grm.ui.albumArtSize.x + grm.ui.albumArtSize.w - 1;
 
 		window.RepaintRect(
@@ -2182,7 +2222,9 @@ class Details {
 		grm.debug.debugLog(`Disc art => Starting lazy spin with async precompute: ${grSet.spinDiscArtImageCount} frames, every ${grSet.spinDiscArtRedrawInterval}ms`);
 
 		const rotationDegreeIncrement = 360 / grSet.spinDiscArtImageCount;
-		const combinedImg = this.combineDiscArtWithCover(false);
+		// Masked (true), like the static frame in setDiscArtRotation(): an unmasked cover would show up
+		// as a square over the CD stub in every spinning frame.
+		const combinedImg = this.combineDiscArtWithCover(true);
 		const currentAlbumId = this.discArt.Path;
 
 		// Main animation timer
@@ -2364,12 +2406,24 @@ class Details {
 		// e.g 72 images -> 360/72 = 5° per tick, same angular spacing as GDI+ but GPU-smooth
 		const angleStep = 360 / grSet.spinDiscArtImageCount;
 
-		grm.debug.debugLog(`Disc art D2D => Starting D2D spin: ${angleStep}°/tick every ${grSet.spinDiscArtRedrawInterval}ms`);
+		// * SMOOTH TIME-BASED SPIN * //
+		// Keeps the configured rotational speed (angleStep per spinDiscArtRedrawInterval), but the timer
+		// ticks as fast as Windows timers allow and the angle advances by real elapsed time.
+		// This way a late tick causes no visible jump, and high refresh rate monitors get more frames.
+		const degreesPerMs = angleStep / grSet.spinDiscArtRedrawInterval;
+		const smoothInterval = 4; // Requested; effective rate is capped by the system timer resolution and repaint speed
+		let lastTick = Date.now();
+
+		grm.debug.debugLog(`Disc art D2D => Starting smooth D2D spin: ${(degreesPerMs * 1000).toFixed(1)}°/s, tick ${smoothInterval}ms`);
 
 		this.discArtRotationTimer = setInterval(() => {
-			this.discArtD2DRotationAngle = (this.discArtD2DRotationAngle + angleStep) % 360;
+			const now = Date.now();
+			const elapsed = Math.min(now - lastTick, 100); // Clamp after stalls so the disc does not jump
+			lastTick = now;
+			if (elapsed <= 0) return;
+			this.discArtD2DRotationAngle = (this.discArtD2DRotationAngle + degreesPerMs * elapsed) % 360;
 			this.repaintDiscArt();
-		}, grSet.spinDiscArtRedrawInterval);
+		}, smoothInterval);
 	}
 	// #endregion
 

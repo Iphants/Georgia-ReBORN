@@ -94,7 +94,14 @@ function on_paint(gr) {
 		grPreloader.drawPreloader(gr);
 		return;
 	}
+	if (!D2D && grm.ui.drawGdiScene(gr)) return; // * GDI+: only the lower bar changed
+
+	const t0 = Date.now();
 	grm.ui.drawMain(gr);
+	const dt = Date.now() - t0;
+	if (grm.display && grm.display.recordPaintTime) {
+		grm.display.recordPaintTime(dt);
+	}
 }
 
 
@@ -114,7 +121,11 @@ function on_size() {
 
 	grm.ui.clearCache('metrics');
 	grm.details.clearCache('metrics');
+	if (typeof PlaylistHeader !== 'undefined' && PlaylistHeader.clear_osu_cards) PlaylistHeader.clear_osu_cards(true);
+	if (typeof PlaylistRow !== 'undefined' && PlaylistRow.clear_osu_pills) PlaylistRow.clear_osu_pills();
+	if (grm.waveBar) grm.waveBar.pillBitmaps = null;
 	grm.display.checkRes();
+	grm.display.detectMonitorRefreshRate();
 
 	if (!grm.display.sizeInitialized) {
 		grm.ui.initPanels();
@@ -632,6 +643,9 @@ function on_mouse_lbtn_up(x, y, m) {
  * @global
  */
 function on_mouse_leave() {
+	if (grm.ui.lowerBarTooltipText !== '') {
+		grm.ui.handleLowerBarTooltip(0, 0, true);
+	}
 	if (grSet.showVolumeBtn_layout && grm.volBtn) {
 		grm.debug.callLog('Volume button => on_mouse_leave');
 		grm.volBtn.on_mouse_leave();
@@ -746,6 +760,10 @@ function on_mouse_move(x, y, m) {
 		return;
 	}
 
+	if (grm.ui.lowerBarTooltipText !== '' && !grm.ui.getTruncatedFieldTooltipAt(x, y)) {
+		grm.ui.handleLowerBarTooltip(x, y, true);
+	}
+
 	if ((grm.ui.displayPlaylist && !grm.ui.displayLibrary || grm.ui.displayPlaylistArtwork || grm.ui.displayLibrarySplit(true)) && mouseInPlaylist(x, y)) {
 		grm.debug.moveLog('Playlist => on_mouse_move');
 		if (SuppressMouseMove(x, y, m)) return;
@@ -774,12 +792,12 @@ function on_mouse_move(x, y, m) {
 		return;
 	}
 
-	if (mouseInLowerBar(x, y, true)) {
-		grm.debug.callLog('Lower bar tooltip => on_mouse_move');
+	if (grm.ui.getTruncatedFieldTooltipAt(x, y)) {
+		grm.debug.callLog('Truncated field tooltip => on_mouse_move');
 		grm.ui.handleLowerBarTooltip(x, y);
 		return;
 	}
-	else if (grm.ui.lowerBarTooltipText != '') {
+	else if (grm.ui.lowerBarTooltipText !== '') {
 		grm.ui.handleLowerBarTooltip(x, y, true);
 	}
 
@@ -1498,17 +1516,9 @@ function mouseInPause(x, y) {
  */
 function mouseInLowerBar(x, y, tooltip) {
 	if (tooltip) {
-		const zoneX = grm.ui.edgeMargin;
-		const zoneY = grm.ui.wh - grm.ui.lowerBarHeight + SCALE(15);
-		const zoneW = grm.ui.lowerBarAvailableW;
-		const zoneH = grm.ui.lowerBarHeight * 0.33;
-
-		if (zoneX <= x && zoneY <= y && zoneX + zoneW >= x && zoneY + zoneH >= y) {
-			grm.debug.moveLog('mouseInLowerBar tooltip');
-			return true;
-		}
+		return !!grm.ui.getTruncatedFieldTooltipAt(x, y);
 	}
-	else if (y > grm.ui.wh - SCALE(120)) {
+	else if (y > grm.ui.wh - grm.ui.lowerBarHeight) {
 		grm.debug.moveLog('mouseInLowerBar');
 		return true;
 	}
@@ -1526,10 +1536,12 @@ function mouseInLowerBar(x, y, tooltip) {
  */
 function mouseInTransport(x, y) {
 	const buttonSize = SCALE(grSet.transportButtonSize_layout);
-	const startX = (grm.ui.ww - grm.ui.lowerBarTotalBtnW) / 2;
+	const playSize = grSet.styleTransportButtons === 'cover' && grm.button && grm.button.btn.play ? grm.button.btn.play.h : buttonSize;
+	const playExtraHalf = Math.ceil(Math.max(0, playSize - buttonSize) * 0.5);
+	const startX = grm.button && grm.button.btn.stop ? grm.button.btn.stop.x : (grm.ui.ww - grm.ui.lowerBarTotalBtnW) / 2;
 	const endX = startX + grm.ui.lowerBarTotalBtnW + (grm.volBtn ? grm.volBtn.w + buttonSize : 0);
-	const startY = grm.ui.lowerBarBtnY;
-	const endY = startY + buttonSize;
+	const startY = grm.ui.lowerBarBtnY - playExtraHalf;
+	const endY = grm.ui.lowerBarBtnY + buttonSize + playExtraHalf;
 
 	if (x >= startX && x <= endX && y >= startY && y <= endY) {
 		grm.debug.moveLog('mouseInTransport');

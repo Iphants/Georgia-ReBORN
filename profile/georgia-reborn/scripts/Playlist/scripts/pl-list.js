@@ -76,15 +76,48 @@ class BaseList {
 		/** @protected @type {boolean} */
 		this.needs_scrollbar_update = false;
 
+		let lastRepaint = 0;
+		let repaintTimer = null;
+		const doRepaint = () => {
+			lastRepaint = Date.now();
+			window.RepaintRect(this.x - SCALE(1), this.y - pl.plman.h, this.w + SCALE(2), this.h + pl.plman.h * 2);
+		};
 		/**
-		 * Throttles a function to limit how often it can be invoked. This specific throttled function
-		 * is used to repaint a rectangular area of a window at most once every frame at a rate of 60fps.
+		 * Adaptive repaint throttle: runs up to the monitor's refresh rate on fast renderers (Direct2D) and
+		 * automatically paces above paint time on software GDI+ so repaints never starve input.
 		 * @type {Function}
 		 * @private
 		 */
-		this.throttled_repaint = Throttle(() => {
-			window.RepaintRect(this.x - SCALE(1), this.y - pl.plman.h, this.w + SCALE(2), this.h + pl.plman.h * 2);
-		}, 1000 / 60);
+		this.throttled_repaint = () => {
+			const interval = BaseList.getAdaptiveRepaintInterval();
+			const elapsed = Date.now() - lastRepaint;
+			if (elapsed >= interval) {
+				if (repaintTimer) {
+					clearTimeout(repaintTimer);
+					repaintTimer = null;
+				}
+				doRepaint();
+			}
+			else if (!repaintTimer) {
+				repaintTimer = setTimeout(() => {
+					repaintTimer = null;
+					doRepaint();
+				}, Math.max(1, Math.ceil(interval - elapsed)));
+			}
+		};
+	}
+
+	/**
+	 * Gets the smoothly-adapted repaint interval (ms) matching the active monitor refresh rate
+	 * and current frame paint load.
+	 * @returns {number} Target interval in ms.
+	 * @static
+	 */
+	static getAdaptiveRepaintInterval() {
+		if (typeof grm !== 'undefined' && grm.display && grm.display.getFrameInterval) {
+			return grm.display.getFrameInterval();
+		}
+		return 1000 / 60;
 	}
 
 	// * PRIVATE METHODS * //
@@ -568,15 +601,34 @@ class BaseListItem {
 	 * @param {number} h - The height.
 	 */
 	constructor(x, y, w, h) {
+		let lastItemRepaint = 0;
+		let itemRepaintTimer = null;
+		const doItemRepaint = () => {
+			lastItemRepaint = Date.now();
+			window.RepaintRect(this.x, this.y, this.w, this.h);
+		};
 		/**
-		 * Throttles a function to limit how often it can be invoked. This specific throttled function
-		 * is used to repaint a rectangular area of a window at most once every frame at a rate of 60fps.
+		 * Adaptive item repaint throttle matching current renderer paint speed.
 		 * @type {Function}
 		 * @private
 		 */
-		this.throttled_repaint = Throttle(() => {
-			window.RepaintRect(this.x, this.y, this.w, this.h);
-		}, 1000 / 60);
+		this.throttled_repaint = () => {
+			const interval = BaseList.getAdaptiveRepaintInterval();
+			const elapsed = Date.now() - lastItemRepaint;
+			if (elapsed >= interval) {
+				if (itemRepaintTimer) {
+					clearTimeout(itemRepaintTimer);
+					itemRepaintTimer = null;
+				}
+				doItemRepaint();
+			}
+			else if (!itemRepaintTimer) {
+				itemRepaintTimer = setTimeout(() => {
+					itemRepaintTimer = null;
+					doItemRepaint();
+				}, Math.max(1, Math.ceil(interval - elapsed)));
+			}
+		};
 
 		this.x = x;
 		this.y = y;

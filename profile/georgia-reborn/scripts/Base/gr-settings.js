@@ -182,6 +182,19 @@ grSet.addProperties({
 	styleRandomAutoColor:               ['Georgia-ReBORN - 03. Style: Random auto color', 'off'], // Use auto color in Random theme
 	styleTopMenuButtons:                ['Georgia-ReBORN - 03. Style: Top menu buttons', 'default'], // default = flat, style of top menu buttons
 	styleTransportButtons:              ['Georgia-ReBORN - 03. Style: Transport buttons', 'default'], // default = flat, style of transport buttons
+	styleCoverFade:                     ['Georgia-ReBORN - 03. Style: Cover fade', true], // Fades the album art edges into the background where it meets other panels
+	styleCoverBgOsu:                    ['Georgia-ReBORN - 03. Style: Cover background (osu)', false], // Needs Blend or Blend 2 style and the Default layout: the whole window shows the cover under a veil tinted with its main color
+	styleCoverBgOsuDim:                 ['Georgia-ReBORN - 03. Style: Cover background (osu) veil', 100], // 0-255 strength of the cover-tinted veil over the cover background
+	styleCoverBgOsuBlur:                ['Georgia-ReBORN - 03. Style: Cover background (osu) blur', 12], // Blur radius in px at full size, only used when the cover fills the window
+	styleCoverBgOsuFrost:               ['Georgia-ReBORN - 03. Style: Cover background (osu) frost', 190], // 0-255 veil strength of the frosted backing behind text areas
+	styleCoverBgOsuCards:               ['Georgia-ReBORN - 03. Style: Cover background (osu) playlist cards', 'glass'], // 'glass' = see-through theme veil, 'solid' = dense backing picked from the text color
+	styleCoverBgOsuCardAlpha:           ['Georgia-ReBORN - 03. Style: Cover background (osu) info card opacity', 215], // 0-255 backing of the now playing card on the left
+	styleCoverBgOsuTopBarAlpha:         ['Georgia-ReBORN - 03. Style: Cover background (osu) top bar opacity', 195], // 0-255 backing of the top menu bar ribbon in osu mode
+	styleCoverBgOsuCardLevel:           ['Georgia-ReBORN - 03. Style: Cover background (osu) album card thickness', 100], // % of the default backing opacity of the playlist album cards
+	styleCoverBgOsuRowLevel:            ['Georgia-ReBORN - 03. Style: Cover background (osu) track row thickness', 100], // % of the default backing opacity of the playlist track rows
+	styleCoverBgOsuCrop:                ['Georgia-ReBORN - 03. Style: Cover background (osu) crop position', 'auto'], // Which part of a tall/square cover is kept in Fill mode: auto (find people), top, upper, center, lower, bottom
+	styleCoverBgOsuFit:                 ['Georgia-ReBORN - 03. Style: Cover background (osu) fit', 'auto'], // 'auto' = as much zoom as looks good between fit and fill; 'fill' = crop to fill the window; 'fit' = whole cover centered over a blurred fill
+	styleCoverBgOsuShowArt:             ['Georgia-ReBORN - 03. Style: Cover background (osu) show album art', false], // Keeps the big album art on the left in osu mode
 	styleProgressBarDesign:             ['Georgia-ReBORN - 03. Style: Progress bar design', 'default'], // default = flat, progress bar design
 	styleProgressBar:                   ['Georgia-ReBORN - 03. Style: Progress bar', 'default'], // default = flat, style of progress bar
 	styleProgressBarFill:               ['Georgia-ReBORN - 03. Style: Progress bar fill', 'default'], // default = flat, style of progress bar fill

@@ -460,7 +460,7 @@ class BioCallbacks {
 
 		bio.ui.draw(gr);
 
-		if (grSet.biographyBgImg && grm.bgImg.biographyBgImg) {
+		if (grSet.biographyBgImg && grm.bgImg.biographyBgImg && !(typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu())) {
 			grm.bgImg.drawBgImage(gr, grm.bgImg.biographyBgImg, grSet.biographyBgImgScale, this.x, this.y, this.w, this.h, grSet.biographyBgImgOpacity, false, 0, 0);
 		}
 

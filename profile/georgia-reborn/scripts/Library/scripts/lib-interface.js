@@ -258,6 +258,7 @@ class LibUserInterface {
 	}
 
 	draw(gr) {
+		if (typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu()) return; // * osu mode: drawBackgrounds already rendered the osu! backdrop + frost layer
 		gr.SetSmoothingMode(SmoothingMode.None); // Disable smoothing for sharp edges on top and bottom bg
 		if (this.style.bg) gr.FillSolidRect(this.x, this.y, this.w + (grSet.libraryLayout === 'split' ? 0 : HD_4K(17, 35)), this.h, this.col.bg);
 		if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) gr.DrawImage(grCol.imgBlended, 0, 0, grm.ui.ww, grm.ui.wh, 0, 0, grCol.imgBlended.Width, grCol.imgBlended.Height);

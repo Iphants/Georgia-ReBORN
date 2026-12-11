@@ -912,7 +912,135 @@ class Button {
 			console.log('**********************************');
 		}
 
+		this._applyCoverPlaySize();
+
 		return this.btnMap;
+	}
+
+	/**
+	 * The size of the Play/Pause button relative to the other transport buttons in the "cover" style.
+	 * @type {number}
+	 */
+	get coverPlayScale() {
+		return 1.58;
+	}
+
+	/**
+	 * Sets the Play/Pause button size: bigger in the "cover" style, normal otherwise.
+	 * Runs on every image rebuild, so switching styles from the menu (which reuses the button map) also resizes it.
+	 * @private
+	 */
+	_applyCoverPlaySize() {
+		if (!this.btnMap || !this.btnMap.Play || !this.btnMap.Pause) return;
+		const normalSize = SCALE(Math.round(grSet.transportButtonSize_layout));
+		const isCover = grSet.styleTransportButtons === 'cover';
+		const size = isCover ? Math.round(normalSize * this.coverPlayScale) : normalSize;
+		const font = isCover ? Font(grFont.fontRebornSymbols, Math.round(grSet.rebornSymbolsBtnFontSize_layout * this.coverPlayScale), 0) : grFont.lowerBarBtn;
+		for (const key of ['Play', 'Pause']) {
+			this.btnMap[key].w = size;
+			this.btnMap[key].h = size;
+			this.btnMap[key].font = font;
+		}
+	}
+
+	/**
+	 * Gets the album art's average color, weighted toward its bottom part (what the lower bar shows),
+	 * so the transport buttons match the blended background. The theme's primary color is only the fallback.
+	 * The pick is cached per album art image.
+	 * @returns {number} The color.
+	 * @private
+	 */
+	_pickCoverBaseColor() {
+		const fallback = grCol.primary != null ? grCol.primary : grCol.transportEllipseBg;
+		const art = grm.ui && grm.ui.albumArt;
+		if (!art) return fallback;
+		const coverKey = grm.ui.albumArtRev; // * Not the file path: on a new track it changes before the image does
+		if (this._coverPickKey === coverKey && this._coverPickCol != null) return this._coverPickCol;
+
+		// * Shrink the cover once (one high-quality pass), then average regions of the small copy
+		const shrink = (src, sx, sy, sw, sh, dw, dh) => {
+			const img = gdi.CreateImage(dw, dh);
+			const g = img.GetGraphics();
+			g.SetInterpolationMode(InterpolationMode.HighQualityBicubic);
+			g.DrawImage(src, 0, 0, dw, dh, sx, sy, sw, sh);
+			img.ReleaseGraphics(g);
+			return img;
+		};
+		const averageOf = (src, sx, sy, sw, sh) => {
+			const px = shrink(src, sx, sy, sw, sh, 1, 1);
+			const scheme = JSON.parse(px.GetColourSchemeJSON(1));
+			if (px && typeof px.Dispose === 'function') px.Dispose();
+			return scheme && scheme[0] ? scheme[0].col : null;
+		};
+
+		let pick = fallback;
+		try {
+			const small = shrink(art, 0, 0, art.Width, art.Height, 40, 40);
+			// * The lower bar shows the bottom of the blurred cover, so that part counts most
+			const bottom = averageOf(small, 0, 32, 40, 8);
+			const whole = averageOf(small, 0, 0, 40, 40);
+			if (small && typeof small.Dispose === 'function') small.Dispose();
+			if (bottom != null && whole != null) {
+				pick = RGB(
+					Math.round(GetRed(bottom) * 0.65 + GetRed(whole) * 0.35),
+					Math.round(GetGreen(bottom) * 0.65 + GetGreen(whole) * 0.35),
+					Math.round(GetBlue(bottom) * 0.65 + GetBlue(whole) * 0.35)
+				);
+			} else if (whole != null) {
+				pick = whole;
+			}
+		} catch (e) {
+			pick = fallback;
+		}
+
+		this._coverPickKey = coverKey;
+		this._coverPickSrc = null; // * Never retain a strong reference to the full-res albumArt bitmap
+		this._coverPickCol = pick;
+		return this._coverPickCol;
+	}
+
+	/**
+	 * Gets a soft version of the album art's main color, used by the "cover" button style and all osu! mode tints:
+	 * keeps its hue, limits the saturation to a calm medium range and clamps the lightness so it is never too dark or pale.
+	 * @returns {number} The color.
+	 * @private
+	 */
+	_getCoverAccentColor() {
+		const base = this._pickCoverBaseColor();
+		const r = GetRed(base) / 255;
+		const g = GetGreen(base) / 255;
+		const b = GetBlue(base) / 255;
+		const max = Math.max(r, g, b);
+		const min = Math.min(r, g, b);
+		let h = 0;
+		let s = 0;
+		let l = (max + min) / 2;
+		const d = max - min;
+		if (d > 1e-6) {
+			s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+			h = max === r ? ((g - b) / d + (g < b ? 6 : 0)) : max === g ? ((b - r) / d + 2) : ((r - g) / d + 4);
+			h /= 6;
+		}
+		// * Soft, comfortable tone: enough color to read as the cover's, never neon.
+		// * Grey covers stay neutral; colored covers get a calm, medium saturation.
+		if (s > 0.06) s = Math.min(Math.max(s, 0.22), 0.4);
+		l = Math.min(Math.max(l, 0.46), 0.6);
+
+		const hue2rgb = (p, q, t) => {
+			if (t < 0) t += 1;
+			if (t > 1) t -= 1;
+			if (t < 1 / 6) return p + (q - p) * 6 * t;
+			if (t < 1 / 2) return q;
+			if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+			return p;
+		};
+		const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+		const p = 2 * l - q;
+		return RGB(
+			Math.round(hue2rgb(p, q, h + 1 / 3) * 255),
+			Math.round(hue2rgb(p, q, h) * 255),
+			Math.round(hue2rgb(p, q, h - 1 / 3) * 255)
+		);
 	}
 
 	/**
@@ -987,9 +1115,34 @@ class Button {
 	 * @param {object} btnStyle - The style config.
 	 * @private
 	 */
-	_drawTransportButton(g, w, h, btnKey, btn, btnColor, btnStyle) {
+	_drawTransportButton(g, w, h, btnKey, btn, btnColor, btnStyle, stateKey = 'Default') {
 		const lineW = SCALE(2);
 		const halfLineW = SCALE(1);
+
+		// * Cover color style: filled circles tinted with the album art's main color
+		if (btnStyle.transportCover) {
+			const isMain = ['Previous', 'Play', 'Pause', 'Next'].includes(btnKey);
+			const accent = this._getCoverAccentColor();
+
+			if (isMain) {
+				// * Main controls: filled circles
+				// * Slightly translucent so the background shows through and the circles sit softly on it
+				let fill = RGBtoRGBA(accent, 225);
+				if (stateKey === 'Hovered') fill = RGBtoRGBA(TintColor(accent, 12), 240);
+				else if (stateKey === 'Down') fill = RGBtoRGBA(ShadeColor(accent, 12), 245);
+				g.FillEllipse(halfLineW, halfLineW, w - lineW - 1, h - lineW - 1, fill);
+			}
+			else if (stateKey !== 'Default') {
+				// * Secondary controls: icon only, a faint circle only on hover/press
+				g.FillEllipse(halfLineW, halfLineW, w - lineW - 1, h - lineW - 1, RGBtoRGBA(accent, stateKey === 'Hovered' ? 60 : 110));
+			}
+
+			// * White icon on dark accents, dark icon on light accents
+			const lum = (0.299 * GetRed(accent) + 0.587 * GetGreen(accent) + 0.114 * GetBlue(accent)) / 255;
+			const iconColor = isMain ? (lum > 0.62 ? RGB(25, 25, 25) : RGB(255, 255, 255)) : btnColor.transportIconColor;
+			g.DrawString(btn.ico, btn.font, iconColor, btn.ico === RebornSymbols.Pause ? -0.5 : 0, 0, w, h, StringFormat(1, 1));
+			return;
+		}
 
 		// * Button backgrounds for styles
 		if (btnStyle.transportDefault) {
@@ -1029,6 +1182,8 @@ class Button {
 		grm.debug.setDebugProfile(grm.debug.showDrawExtendedTiming, 'create', 'createButtonImages');
 		if (createButtonMap || IsEmpty(this.btnMap)) {
 			this.btnMap = this._createButtonMap();
+		} else {
+			this._applyCoverPlaySize(); // * Style may have changed while the map was reused
 		}
 
 		const btnCompact = grSet.topMenuCompactSymbolOnly ? this.btnMap.Hamburger.ico : `${this.btnMap.Hamburger.ico} Menu`;
@@ -1044,7 +1199,8 @@ class Button {
 			const btnStateImages = {};
 
 			if (['menu', 'compact', 'window'].includes(btn.type)) {
-				const img = gdi.CreateImage(100, 100);
+				if (!this._measureImg) this._measureImg = gdi.CreateImage(1, 1);
+				const img = this._measureImg;
 				const g = img.GetGraphics();
 				const textToMeasure = (btn.type === 'compact') ? btnCompact : btn.ico;
 				const width = g.CalcTextWidth(textToMeasure, btn.font);
@@ -1082,7 +1238,7 @@ class Button {
 					this._drawTopMenuButton(g, w, h, btn, btnState, btnColor, btnStateStyle);
 				}
 				else if (btn.type === 'transport') {
-					this._drawTransportButton(g, w, h, btnKey, btn, btnColor, btnStateStyle);
+					this._drawTransportButton(g, w, h, btnKey, btn, btnColor, btnStateStyle, stateKey);
 				}
 				else if (btn.type === 'backforward') {
 					g.DrawString(btn.ico, btn.font, pl.col.plman_text_hovered, btnKey === 'Back' ? -1 : 0, 0, w, h, StringFormat(1, 1));
@@ -1206,16 +1362,25 @@ class Button {
 
 		const btnSize = SCALE(grSet.transportButtonSize_layout);
 		const btnSpacing = SCALE(grSet.transportButtonSpacing_layout);
-		const btnWidthTotal = btnSize * buttonCount + btnSpacing * (buttonCount - 1);
-		const x = (ww - btnWidthTotal) * 0.5;
+		// * Cover color style: Play/Pause (index 2) is bigger; buttons after it shift right, and it stays vertically centered
+		// * It also splits the buttons into groups: [Stop]  [Prev Play Next]  [order, volume, ...], with Play at the window center
+		const isCover = grSet.styleTransportButtons === 'cover';
+		const playSize = isCover && this.btnImg.Play ? this.btnImg.Play.Default.Width : btnSize;
+		const playExtra = playSize - btnSize;
+		const groupGap = isCover ? SCALE(28) : 0;
+		const btnWidthTotal = btnSize * buttonCount + btnSpacing * (buttonCount - 1) + playExtra;
+		const x = isCover
+			? ww * 0.5 - ((btnSize + btnSpacing) * 2 + groupGap + playSize * 0.5)
+			: (ww - btnWidthTotal) * 0.5;
 		const y = grm.ui.getLowerBarButtonsY();
-		const calcX = (index) => x + (btnSize + btnSpacing) * index;
+		const calcX = (index) => x + (btnSize + btnSpacing) * index +
+			(index > 2 ? playExtra : 0) + (index >= 1 ? groupGap : 0) + (index > 3 ? groupGap : 0);
 
 		buttonCount = 0;
 
 		this.btn.stop = new Button(x, y, btnSize, btnSize, 'Stop', this.btnImg.Stop, this.lowerTransportTooltip('stop'));
 		this.btn.prev = new Button(calcX(++buttonCount), y, btnSize, btnSize, 'Previous', this.btnImg.Previous, this.lowerTransportTooltip('prev'));
-		this.btn.play = new Button(calcX(++buttonCount), y, btnSize, btnSize, 'PlayPause', !fb.IsPlaying || fb.IsPaused ? this.btnImg.Play : this.btnImg.Pause, this.lowerTransportTooltip('play'));
+		this.btn.play = new Button(calcX(++buttonCount), Math.round(y - playExtra / 2), playSize, playSize, 'PlayPause', !fb.IsPlaying || fb.IsPaused ? this.btnImg.Play : this.btnImg.Pause, this.lowerTransportTooltip('play'));
 		this.btn.next = new Button(calcX(++buttonCount), y, btnSize, btnSize, 'Next', this.btnImg.Next, this.lowerTransportTooltip('next'));
 
 		if (grSet.showPlaybackOrderBtn_layout) {
@@ -1341,7 +1506,8 @@ class Button {
 			transportDefault: grSet.styleTransportButtons === 'default',
 			transportBevel  : grSet.styleTransportButtons === 'bevel',
 			transportInner  : grSet.styleTransportButtons === 'inner',
-			transportEmboss : grSet.styleTransportButtons === 'emboss'
+			transportEmboss : grSet.styleTransportButtons === 'emboss',
+			transportCover  : grSet.styleTransportButtons === 'cover'
 		};
 	}
 

@@ -1785,6 +1785,19 @@ class Debug {
 			}
 		}
 	}
+
+	/**
+	 * Sets a line in the timings of the debug performance overlay, replacing the previous one of the same name.
+	 * @param {string} name - The name of the timing.
+	 * @param {string} text - The value to show.
+	 */
+	setOverlayTiming(name, text) {
+		if (!grCfg.settings.showDebugPerformanceOverlay) return;
+		const line = `${name}: ${text}`;
+		const index = this.debugTimingsArray.findIndex(value => value.startsWith(`${name}: `));
+		if (index === -1) this.debugTimingsArray.push(line);
+		else this.debugTimingsArray[index] = line;
+	}
 	// #endregion
 
 	// * PUBLIC METHODS - REPAINT * //

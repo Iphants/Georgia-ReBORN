@@ -168,6 +168,25 @@ class ContextMenus {
 			}).bind(null, style[1]), { is_radio_checked: style[1] === grSet.styleTopMenuButtons });
 		}
 		cm.append(topMenuStyleMenu);
+
+		if (grSet.styleCoverBgOsu && grSet.layout === 'default') {
+			const topBarBgMenu = new ContextMenu('Top bar background');
+			const topBarBgLevels = [
+				['Thick', 240],
+				['Medium (default)', 195],
+				['Thin', 150],
+				['Very thin', 105],
+				['Thinnest', 60],
+				['Off', 0]
+			];
+			for (const [label, alpha] of topBarBgLevels) {
+				topBarBgMenu.appendItem(label, () => {
+					grSet.styleCoverBgOsuTopBarAlpha = alpha;
+					window.Repaint();
+				}, { is_radio_checked: grSet.styleCoverBgOsuTopBarAlpha === alpha });
+			}
+			cm.append(topBarBgMenu);
+		}
 	}
 
 	/**
@@ -1260,11 +1279,13 @@ class ContextMenus {
 			cm.append(waveformBarResolutionMenu);
 
 			const waveformBarDesignMenu = new ContextMenu('Style');
-			const waveformBarDesign = [['Waveform', 'waveform'], ['Bars', 'bars'], ['Dots', 'dots'], ['Halfbars', 'halfbars']];
+			const waveformBarDesign = [['Waveform', 'waveform'], ['Bars', 'bars'], ['Dots', 'dots'], ['Halfbars', 'halfbars'], ['Pills', 'pills']];
 			for (const design of waveformBarDesign) {
 				waveformBarDesignMenu.appendItem(design[0], () => {
+					const pillsChanged = (design[1] === 'pills') !== (grSet.waveformBarDesign === 'pills');
 					grSet.waveformBarDesign = design[1];
 					grm.waveBar.updateConfig({ preset: { barDesign: design[1] } });
+					if (pillsChanged) on_size(); // * Pills use a taller lower bar, so re-layout the window
 				}, { is_radio_checked: design[1] === grSet.waveformBarDesign });
 			}
 			cm.append(waveformBarDesignMenu);

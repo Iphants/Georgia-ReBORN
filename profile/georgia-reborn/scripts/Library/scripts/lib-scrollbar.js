@@ -256,7 +256,10 @@ class LibScrollbar {
 						if (!this.narrow.show || libSet.sbarShow != 1) lib.ui.theme.DrawThemeBackground(gr, sbar_x, this.y, sbar_w, this.h);
 						lib.ui.theme.SetPartAndStateID(3, this.narrow.show ? 2 : !this.hover && !this.bar.isDragging ? 1 : this.hover && !this.bar.isDragging ? 2 : 3);
 						lib.ui.theme.DrawThemeBackground(gr, sbar_x + (this.narrow.show ? lib.ui.sbar.narrowWidth - SCALE(1) : 0), this.y + this.bar.y, sbar_w, this.bar.h);
-						if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) {
+						if (grSet.styleBlend && grm.ui.isCoverBgOsu()) {
+							grm.ui.drawCoverBgArea(gr, sbar_x - SCALE(12), this.y - SCALE(8), grm.ui.ww, grm.ui.wh);
+						}
+						else if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) {
 							gr.DrawImage(grCol.imgBlended, sbar_x - SCALE(12), this.y - SCALE(8), grm.ui.ww, grm.ui.wh, sbar_x - SCALE(12), this.y - SCALE(6), grCol.imgBlended.Width, grCol.imgBlended.Height);
 						}
 					} else {

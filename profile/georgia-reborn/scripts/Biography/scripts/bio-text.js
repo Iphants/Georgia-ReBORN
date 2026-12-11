@@ -880,14 +880,20 @@ class BioText {
 								if (item.dropShadowLevel) { // nowplaying & lyrics only
 									gr.GdiDrawText(item.text, item.font, bio.ui.col.dropShadow, bio.panel.text.l + item.dropShadowLevel, item_y + item.dropShadowLevel + item.offset, bio.panel.text.w, item.h2, item.align);
 								}
-								gr.GdiDrawText(item.text, item.font, item.col, bio.panel.text.l, item_y + item.offset, bio.panel.text.w, item.h2, item.align);
+								const drawCol = typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu()
+									? (item.subHeading || item.sectionHeading ? bio.ui.col.headingText : bio.ui.col.text)
+									: item.col;
+								gr.GdiDrawText(item.text, item.font, drawCol, bio.panel.text.l, item_y + item.offset, bio.panel.text.w, item.h2, item.align);
 								if (item.members_tt_needed) this.checkTooltip(item, bio.panel.text.l, true, bio.panel.text.w, 0, 0, 0, item_y + item.offset);
 							}
 							else {
+								const drawCol = typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu()
+									? (item.subHeading || item.sectionHeading ? bio.ui.col.headingText : bio.ui.col.text)
+									: item.col;
 								if (item.rowStripe) gr.FillSolidRect(bio.panel.text.l, item_y + item.stripeOffset, bio.panel.text.w, item.h3, item.rowStripe);
 								if (item.sectionLine) gr.DrawLine(item.sectionLineX1, iy, item.sectionLineX2, iy, bio.ui.style.l_w, bio.ui.col.sectionLine);
-								gr.GdiDrawText(item.name, item.font, item.col, bio.panel.text.l, item_y + item.offset, this.reader.w.nameCol, item.h2, item.align);
-								gr.GdiDrawText(item.value, item.font, item.col, bio.panel.text.l + this.reader.w.nameCol + this.reader.w.spaceCol, item_y + item.offset, this.reader.w.valueCol, item.h2, item.align);
+								gr.GdiDrawText(item.name, item.font, drawCol, bio.panel.text.l, item_y + item.offset, this.reader.w.nameCol, item.h2, item.align);
+								gr.GdiDrawText(item.value, item.font, drawCol, bio.panel.text.l + this.reader.w.nameCol + this.reader.w.spaceCol, item_y + item.offset, this.reader.w.valueCol, item.h2, item.align);
 								if (item.name_tt_needed || item.value_tt_needed) this.checkTooltip(item, bio.panel.text.l, item.name_tt_needed, this.reader.w.nameCol, bio.panel.text.l + this.reader.w.nameCol + this.reader.w.spaceCol, item.value_tt_needed, this.reader.w.valueCol, item_y + item.offset);
 							}
 						}
@@ -933,14 +939,20 @@ class BioText {
 								if (item.dropShadowLevel) { // nowplaying & lyrics only
 									gr.GdiDrawText(item.text, item.font, bio.ui.col.dropShadow, bio.panel.text.l + item.dropShadowLevel, item_y + item.dropShadowLevel + item.offset, bio.panel.text.w, item.h2, item.align);
 								}
-								gr.GdiDrawText(item.text, item.font, item.col, bio.panel.text.l, item_y + item.offset, bio.panel.text.w, item.h2, item.align);
+								const drawCol = typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu()
+									? (item.subHeading || item.sectionHeading ? bio.ui.col.headingText : bio.ui.col.text)
+									: item.col;
+								gr.GdiDrawText(item.text, item.font, drawCol, bio.panel.text.l, item_y + item.offset, bio.panel.text.w, item.h2, item.align);
 								if (item.composers_tt_needed) this.checkTooltip(item, bio.panel.text.l, true, bio.panel.text.w, 0, 0, 0, item_y + item.offset);
 							}
 							else {
+								const drawCol = typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu()
+									? (item.subHeading || item.sectionHeading ? bio.ui.col.headingText : bio.ui.col.text)
+									: item.col;
 								if (item.rowStripe) gr.FillSolidRect(bio.panel.text.l, item_y + item.stripeOffset, bio.panel.text.w, item.h3, item.rowStripe);
 								if (item.sectionLine) gr.DrawLine(item.sectionLineX1, iy, item.sectionLineX2, iy, bio.ui.style.l_w, bio.ui.col.sectionLine);
-								gr.GdiDrawText(item.name, item.font, item.col, bio.panel.text.l, item_y + item.offset, this.reader.w.nameCol, item.h2, item.align);
-								gr.GdiDrawText(item.value, item.font, item.col, bio.panel.text.l + this.reader.w.nameCol + this.reader.w.spaceCol, item_y + item.offset, this.reader.w.valueCol, item.h2, item.align);
+								gr.GdiDrawText(item.name, item.font, drawCol, bio.panel.text.l, item_y + item.offset, this.reader.w.nameCol, item.h2, item.align);
+								gr.GdiDrawText(item.value, item.font, drawCol, bio.panel.text.l + this.reader.w.nameCol + this.reader.w.spaceCol, item_y + item.offset, this.reader.w.valueCol, item.h2, item.align);
 								if (item.name_tt_needed || item.value_tt_needed) this.checkTooltip(item, bio.panel.text.l, item.name_tt_needed, this.reader.w.nameCol, bio.panel.text.l + this.reader.w.nameCol + this.reader.w.spaceCol, item.value_tt_needed, this.reader.w.valueCol, item_y + item.offset);
 							}
 						}

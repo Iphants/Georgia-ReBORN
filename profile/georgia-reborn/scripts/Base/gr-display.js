@@ -104,12 +104,131 @@ class Display {
 			}
 		};
 
+		// * FRAME PACING (MONITOR-NATIVE + SMOOTH ADAPTIVE LOAD GLIDE) * //
+		/** @public @type {number} Detected monitor refresh rate (Hz). */
+		this.monitorHz = D2D ? 120 : 60;
+		/** @public @type {number} Native monitor frame interval (ms). */
+		this.nativeIntervalMs = 1000 / this.monitorHz;
+		/** @public @type {number} Current smoothly-adapted target frame interval (ms). */
+		this.currentIntervalMs = this.nativeIntervalMs;
+		/** @public @type {?number} Exponentially smoothed on_paint duration (ms). */
+		this.paintTimeMs = null;
+		/** @public @type {number} Monotonic counter incremented after each completed paint. */
+		this.paintSeq = 0;
+		/** @private @type {number} Last timestamp when monitor refresh rate was queried. */
+		this._lastHzCheckTime = 0;
+
 		// * INITIALIZE * //
 		grm.ui.ww = window.Width;  // These are actually only needed here for cosmetic reasons: to update child window when the user changes the hardcoded frame style to 3 (NoBorder).
 		grm.ui.wh = window.Height; // These are actually only needed here for cosmetic reasons: to update child window when the user changes the hardcoded frame style to 3 (NoBorder).
 		RES._4K = grSet.displayRes === '4K' || window.Width > 2560 && window.Height > 1600;
 		this.setWindowSizeLimitsForLayouts(window.Width, window.Height);
+		setTimeout(() => this.detectMonitorRefreshRate(true), 200);
 	}
+
+	// * PUBLIC METHODS - FRAME PACING * //
+	// #region PUBLIC METHODS - FRAME PACING
+	/**
+	 * Detects the active monitor's refresh rate from Windows (UIWizard or WMI Win32_VideoController),
+	 * updating the target frame interval dynamically instead of hardcoding a fixed Hz.
+	 * Throttled so resize drags never spam WMI.
+	 * @param {boolean} [force] - Bypass throttle check.
+	 */
+	detectMonitorRefreshRate(force = false) {
+		const now = Date.now();
+		if (!force && (now - this._lastHzCheckTime) < 3000) return;
+		this._lastHzCheckTime = now;
+
+		let detectedHz = 0;
+
+		// * 1. Fast path: check UIWizard if it exposes refresh rate
+		try {
+			const uiwHz = Number(UIWizard && (UIWizard.DisplayRefreshRate || UIWizard.RefreshRate)) || 0;
+			if (uiwHz >= 30 && uiwHz <= 540) detectedHz = uiwHz;
+		} catch (e) {}
+
+		// * 2. Windows WMI in-process COM query (no console window, ~10ms)
+		if (!detectedHz) {
+			try {
+				const locator = new ActiveXObject('WbemScripting.SWbemLocator');
+				const svc = locator.ConnectServer('.', 'root\\cimv2');
+				const items = svc.ExecQuery('SELECT CurrentRefreshRate, CurrentHorizontalResolution FROM Win32_VideoController');
+				const count = Number(items && items.Count) || 0;
+				for (let i = 0; i < count; i++) {
+					const gpu = items.ItemIndex(i);
+					const hz = Number(gpu && gpu.CurrentRefreshRate) || 0;
+					const res = Number(gpu && gpu.CurrentHorizontalResolution) || 0;
+					if (res > 0 && hz >= 30 && hz <= 540 && hz > detectedHz) {
+						detectedHz = hz;
+					}
+				}
+			} catch (e) {}
+		}
+
+		if (detectedHz > 0) {
+			// Normalize fractional Windows refresh rates (e.g. 59 -> 60, 143 -> 144, 179 -> 180, 239 -> 240)
+			const snapMap = { 59: 60, 74: 75, 119: 120, 143: 144, 164: 165, 179: 180, 239: 240, 359: 360 };
+			const hz = Math.min(360, Math.max(30, snapMap[detectedHz] || detectedHz));
+			const changed = hz !== this.monitorHz;
+			this.monitorHz = hz;
+			this.nativeIntervalMs = 1000 / hz;
+			if (changed) {
+				if (this.paintTimeMs == null || this.paintTimeMs / this.nativeIntervalMs <= 0.72) {
+					this.currentIntervalMs = this.nativeIntervalMs;
+				}
+				else if (this.currentIntervalMs < this.nativeIntervalMs) {
+					this.currentIntervalMs = this.nativeIntervalMs;
+				}
+				console.log(`Display => monitor refresh rate: ${this.monitorHz}Hz (${this.nativeIntervalMs.toFixed(2)}ms)`);
+			}
+		}
+	}
+
+	/**
+	 * Records the duration of a completed on_paint frame and smoothly adjusts the active frame
+	 * interval so scrolling stays locked to the monitor's native refresh rate while headroom exists,
+	 * and glides down gradually (imperceptibly) only when paint load approaches the frame budget.
+	 * @param {number} dt - Paint duration in milliseconds.
+	 */
+	recordPaintTime(dt) {
+		this.paintSeq++;
+		const clampedDt = Math.max(0, Math.min(200, dt));
+		this.paintTimeMs = this.paintTimeMs == null
+			? clampedDt
+			: (this.paintTimeMs * 0.8 + clampedDt * 0.2);
+
+		const nativeMs = this.nativeIntervalMs;
+		const curMs = this.currentIntervalMs;
+		const load = this.paintTimeMs / Math.max(1, curMs);
+
+		if (load > 0.72) {
+			// Approaching heavy threshold: gently glide interval up (lower FPS) without abrupt cliffs
+			const desiredMs = Math.min(33.33, Math.max(nativeMs, this.paintTimeMs * 1.35 + 1.5));
+			const maxStep = load >= 1.15 ? 1.8 : 0.55;
+			this.currentIntervalMs = Math.min(desiredMs, curMs + maxStep);
+		}
+		else if (curMs > nativeMs && this.paintTimeMs < (curMs - 0.5) * 0.58) {
+			// Comfortable headroom recovered (with hysteresis): gently glide back up to native monitor Hz
+			this.currentIntervalMs = Math.max(nativeMs, curMs - 0.35);
+		}
+	}
+
+	/**
+	 * Gets the current smoothly-adapted target frame interval in milliseconds.
+	 * @returns {number} Target frame interval in ms.
+	 */
+	getFrameInterval() {
+		return this.currentIntervalMs || this.nativeIntervalMs || (1000 / 60);
+	}
+
+	/**
+	 * Gets the integer setTimeout delay (ms) matching the current adaptive frame interval.
+	 * @returns {number} Delay in ms (>= 2).
+	 */
+	getTimerDelay() {
+		return Math.max(2, Math.round(this.getFrameInterval() - 0.4));
+	}
+	// #endregion
 
 	// * PUBLIC METHODS - INITIALIZATION * //
 	// #region PUBLIC METHODS - INITIALIZATION

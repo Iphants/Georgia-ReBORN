@@ -613,12 +613,98 @@ class TopMenuOptions {
 		});
 		styleTopButtonsMenu.appendTo(styleButtonsMenu);
 		const styleTransportButtonsMenu = new Menu('Transport');
-		styleTransportButtonsMenu.addRadioItems(['Default', 'Bevel', 'Inner', 'Emboss', 'Minimal'], grSet.styleTransportButtons, ['default', 'bevel', 'inner', 'emboss', 'minimal'], (style) => {
+		styleTransportButtonsMenu.addRadioItems(['Default', 'Bevel', 'Inner', 'Emboss', 'Minimal', 'Cover color'], grSet.styleTransportButtons, ['default', 'bevel', 'inner', 'emboss', 'minimal', 'cover'], (style) => {
 			grm.ui.setStyle('styleTransportButtons', style);
 			grm.ui.updateStyle();
 		});
 		styleTransportButtonsMenu.appendTo(styleButtonsMenu);
 		styleButtonsMenu.appendTo(styleMenu);
+		styleMenu.addToggleItem('Cover fade', grSet, 'styleCoverFade', () => {
+			on_size(); // * Rebuilds the scaled album art with or without the fade
+			window.Repaint();
+		});
+		const coverBgOsuMenu = new Menu('Cover background (osu!)');
+		const coverBgOsuNeedsDefaultLayout = grSet.layout !== 'default';
+		const coverBgOsuNeedsBlend = !grSet.styleBlend && !grSet.styleBlend2;
+		const coverBgOsuUnavailable = coverBgOsuNeedsDefaultLayout || coverBgOsuNeedsBlend;
+		const coverBgOsuLabel = coverBgOsuNeedsDefaultLayout
+			? 'Enabled (Default layout only)'
+			: coverBgOsuNeedsBlend ? 'Enabled (needs Blend style)' : 'Enabled';
+		coverBgOsuMenu.addToggleItem(coverBgOsuLabel, grSet, 'styleCoverBgOsu', () => {
+			grm.ui.initTheme(); // * Rebuilds the background image
+			window.Repaint();
+		}, coverBgOsuUnavailable);
+		coverBgOsuMenu.addToggleItem('Show album art on the left', grSet, 'styleCoverBgOsuShowArt', () => {
+			grm.colorStyles.setStyleBlend();
+			if (grm.ui.isCoverBgOsu() && grCol.imgBlended) {
+				grm.colorStyles.adaptOsuBarColors(grCol.imgBlended);
+				grm.button.createButtons(grm.ui.ww, grm.ui.wh, true, false);
+				grm.button.initButtonState();
+			}
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		coverBgOsuMenu.addSeparator();
+		coverBgOsuMenu.createRadioSubMenu('Veil', ['Light', 'Medium (default)', 'Strong'], grSet.styleCoverBgOsuDim, [60, 100, 150], (dim) => {
+			grSet.styleCoverBgOsuDim = dim;
+			grm.colorStyles.setStyleBlend();
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		coverBgOsuMenu.createRadioSubMenu('Cover size', ['Auto (default)', 'Fill window', 'Fit (whole cover)'], grSet.styleCoverBgOsuFit, ['auto', 'fill', 'fit'], (mode) => {
+			grSet.styleCoverBgOsuFit = mode;
+			grm.colorStyles.setStyleBlend();
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		const cropNames = ['Auto: follow people (default)', 'Top', 'Upper', 'Center', 'Lower', 'Bottom'];
+		const cropValues = ['auto', 'top', 'upper', 'center', 'lower', 'bottom'];
+		const applyCrop = () => {
+			grm.colorStyles.setStyleBlend();
+			if (pl.playlist && pl.playlist.repaint) pl.playlist.repaint();
+			window.Repaint();
+		};
+		coverBgOsuMenu.createRadioSubMenu('Crop position (Fill)', cropNames, grSet.styleCoverBgOsuCrop || 'auto', cropValues, (pos) => {
+			grSet.styleCoverBgOsuCrop = pos;
+			applyCrop();
+		}, !grSet.styleCoverBgOsu);
+		const cropMetadb = fb.GetNowPlaying();
+		const cropAlbum = cropMetadb ? $('%album%', cropMetadb) : '';
+		const cropAlbumLabel = cropAlbum ? `Crop position for this album (${cropAlbum.length > 30 ? `${cropAlbum.slice(0, 30)}...` : cropAlbum})` : 'Crop position for this album';
+		coverBgOsuMenu.createRadioSubMenu(cropAlbumLabel, ['Same as default', ...cropNames.map(n => n.replace(' (default)', ''))], cropMetadb ? OsuCrop.get(cropMetadb) : '', ['', ...cropValues], (pos) => {
+			OsuCrop.set(cropMetadb, pos);
+			applyCrop();
+		}, !grSet.styleCoverBgOsu || !cropMetadb);
+		coverBgOsuMenu.createRadioSubMenu('Playlist cards', ['See-through (default)', 'Solid'], grSet.styleCoverBgOsuCards, ['glass', 'solid'], (style) => {
+			grSet.styleCoverBgOsuCards = style;
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		const plLevels = ['Thick', 'Medium (default)', 'Thin', 'Very thin', 'Thinnest'];
+		const plLevelValues = [130, 100, 75, 50, 30];
+		coverBgOsuMenu.createRadioSubMenu('Album card background', plLevels, grSet.styleCoverBgOsuCardLevel, plLevelValues, (level) => {
+			grSet.styleCoverBgOsuCardLevel = level;
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		coverBgOsuMenu.createRadioSubMenu('Track row background', plLevels, grSet.styleCoverBgOsuRowLevel, plLevelValues, (level) => {
+			grSet.styleCoverBgOsuRowLevel = level;
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		coverBgOsuMenu.createRadioSubMenu('Info card background', ['Thick', 'Medium (default)', 'Thin', 'Very thin', 'Thinnest'], grSet.styleCoverBgOsuCardAlpha, [240, 215, 170, 120, 70], (alpha) => {
+			grSet.styleCoverBgOsuCardAlpha = alpha;
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		coverBgOsuMenu.createRadioSubMenu('Top bar background', ['Thick', 'Medium (default)', 'Thin', 'Very thin', 'Thinnest', 'Off'], grSet.styleCoverBgOsuTopBarAlpha, [240, 195, 150, 105, 60, 0], (alpha) => {
+			grSet.styleCoverBgOsuTopBarAlpha = alpha;
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		coverBgOsuMenu.createRadioSubMenu('Lower bar blur', ['Thick', 'Medium (default)', 'Thin', 'Very thin', 'Thinnest', 'Off'], grSet.styleCoverBgOsuFrost, [225, 190, 140, 90, 45, 0], (frost) => {
+			grSet.styleCoverBgOsuFrost = frost;
+			grm.colorStyles.setStyleBlend();
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		coverBgOsuMenu.createRadioSubMenu('Blur', ['None', 'Light', 'Medium (default)', 'Strong'], grSet.styleCoverBgOsuBlur, [0, 6, 12, 24], (blur) => {
+			grSet.styleCoverBgOsuBlur = blur;
+			grm.colorStyles.setStyleBlend();
+			window.Repaint();
+		}, !grSet.styleCoverBgOsu);
+		coverBgOsuMenu.appendTo(styleMenu);
 
 		// * STYLES - PROGRESS BAR * //
 		const styleProgressBarMenu = new Menu('Progress bar');
@@ -1153,6 +1239,12 @@ class TopMenuOptions {
 	layoutOptions(menu) {
 		menu.createRadioSubMenu('Layout', ['Default', 'Artwork', 'Compact'], grSet.layout, ['default', 'artwork', 'compact'], (layout) => {
 			grSet.layout = layout;
+			const disabledOsu = grSet.layout !== 'default' && grSet.styleCoverBgOsu;
+			if (disabledOsu) {
+				grSet.styleCoverBgOsu = false;
+				grm.colorStyles.coverBgParts = null;
+				grm.ui.coverBgKey = '';
+			}
 			if (grSet.layout === 'artwork') {
 				grSet.showPanelOnStartup = 'cover';
 			}
@@ -1161,6 +1253,9 @@ class TopMenuOptions {
 			}
 			grm.ui.displayPanel(false, true);
 			grm.display.updatePlayerSize('small');
+			if (disabledOsu) {
+				grm.ui.initTheme();
+			}
 		}, grSet.lockPlayerSize);
 	}
 	// #endregion
@@ -1854,6 +1949,7 @@ class TopMenuOptions {
 				grm.peakBar.stopPeakmeter();
 			}
 			if (grSet.seekbar === 'waveformbar') grm.waveBar.updateBar();
+			if (grSet.waveformBarDesign === 'pills') on_size(); // * Lower bar height depends on Pills + waveform bar
 
 			window.Repaint();
 		});
@@ -1987,9 +2083,11 @@ class TopMenuOptions {
 			grm.waveBar.updateBar(true);
 		});
 
-		playerControlsWaveformBarMenu.createRadioSubMenu('Style', ['Waveform', 'Bars', 'Dots', 'Halfbars'], grSet.waveformBarDesign, ['waveform', 'bars', 'dots', 'halfbars'], (design) => {
+		playerControlsWaveformBarMenu.createRadioSubMenu('Style', ['Waveform', 'Bars', 'Dots', 'Halfbars', 'Pills'], grSet.waveformBarDesign, ['waveform', 'bars', 'dots', 'halfbars', 'pills'], (design) => {
+			const pillsChanged = (design === 'pills') !== (grSet.waveformBarDesign === 'pills');
 			grSet.waveformBarDesign = design;
 			grm.waveBar.updateConfig({ preset: { barDesign: design } });
+			if (pillsChanged) on_size(); // * Pills use a taller lower bar, so re-layout the window
 		});
 
 		const playerControlsWaveformBarSizeMenu = new Menu('Size');

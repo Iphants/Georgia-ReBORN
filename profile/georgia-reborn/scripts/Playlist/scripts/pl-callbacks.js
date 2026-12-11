@@ -47,7 +47,8 @@ class PlaylistCallbacks {
 	 * @param {GdiGraphics} gr - The GDI graphics object.
 	 */
 	on_paint(gr) {
-		gr.FillSolidRect(this.x, this.y, this.w, this.h, pl.col.bg); // Main bg
+		const osuBg = grSet.styleBlend && grm.ui.isCoverBgOsu(); // * osu mode: drawBackgrounds already rendered the cover + frost layer
+		if (!osuBg) gr.FillSolidRect(this.x, this.y, this.w, this.h, pl.col.bg); // Main bg
 
 		if (!this.is_activated) {
 			this.is_activated = true;
@@ -58,11 +59,14 @@ class PlaylistCallbacks {
 			pl.playlist.reinitialize();
 		}
 
-		if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended && (grm.ui.displayPlaylist || grm.ui.displayPlaylistArtwork)) { // * Display the full image
+		if (osuBg) {
+			if (grm.ui.displayLibrarySplit()) grm.ui.drawCoverBgArea(gr, this.x, 0, grm.ui.ww, grm.ui.wh); // * Covers the Library next to it
+		}
+		else if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended && (grm.ui.displayPlaylist || grm.ui.displayPlaylistArtwork)) { // * Display the full image
 			gr.DrawImage(grCol.imgBlended, grm.ui.displayLibrarySplit() ? grSet.panelWidthAuto ? this.x : grm.ui.ww * 0.5 : 0, 0, grm.ui.ww, grm.ui.wh, grm.ui.displayLibrarySplit() ? grSet.panelWidthAuto ? grm.ui.albumArtSize.x + grm.ui.albumArtSize.w : grm.ui.ww * 0.5 : 0, 0, grCol.imgBlended.Width, grCol.imgBlended.Height);
 		}
 
-		if (grSet.playlistBgImg && grm.bgImg.playlistBgImg) { // * Display the full image
+		if (grSet.playlistBgImg && grm.bgImg.playlistBgImg && !grm.ui.isCoverBgOsu()) { // * Display the full image
 			grm.bgImg.drawBgImage(gr, grm.bgImg.playlistBgImg, grSet.playlistBgImgScale, this.x, this.y, this.w, this.h, grSet.playlistBgImgOpacity, false, 0, 0);
 		}
 
@@ -75,7 +79,11 @@ class PlaylistCallbacks {
 		gr.FillSolidRect(this.x, this.y + this.h - pl.geo.row_h, this.w, pl.geo.row_h + grm.ui.lowerBarHeight, pl.col.bg); // Hide alpha overlapping at the bottom
 		gr.FillSolidRect(this.x, this.y + this.h, this.w, grm.ui.lowerBarHeight, grCol.bg); // Hide alpha overlapping at the bottom
 
-		if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) { // * Display only top and bottom
+		if (osuBg) { // * Display only top and bottom
+			grm.ui.drawCoverBgArea(gr, this.x, 0, grm.ui.ww, this.y + pl.plman.h);
+			grm.ui.drawCoverBgArea(gr, this.x, this.y + this.h - pl.geo.row_h, grm.ui.ww, grm.ui.wh);
+		}
+		else if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) { // * Display only top and bottom
 			gr.DrawImage(grCol.imgBlended, this.x, this.y - this.h - grm.ui.topMenuHeight - grm.ui.lowerBarHeight + pl.plman.h, grm.ui.ww, grm.ui.wh, this.x, this.y - this.h - grm.ui.topMenuHeight - grm.ui.lowerBarHeight + pl.plman.h, grCol.imgBlended.Width, grCol.imgBlended.Height);
 			gr.DrawImage(grCol.imgBlended, this.x, this.y + this.h - pl.geo.row_h, grm.ui.ww, grm.ui.wh, this.x, this.y + this.h - pl.geo.row_h, grCol.imgBlended.Width, grCol.imgBlended.Height);
 		}
@@ -84,7 +92,7 @@ class PlaylistCallbacks {
 			pl.plman.on_paint(gr);
 		}
 
-		if (grSet.playlistBgImg && grm.bgImg.playlistBgImg) { // * Display only top and bottom
+		if (grSet.playlistBgImg && grm.bgImg.playlistBgImg && !grm.ui.isCoverBgOsu()) { // * Display only top and bottom
 			grm.bgImg.drawBgImage(gr, grm.bgImg.playlistBgImg, grSet.playlistBgImgScale, this.x, this.y, this.w, this.h, grSet.playlistBgImgOpacity, true, this.plman_h, this.plman_h * 2 - SCALE(4));
 		}
 	}

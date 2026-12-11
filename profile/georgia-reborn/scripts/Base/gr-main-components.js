@@ -25,7 +25,7 @@ class ArtCache {
 	 * that image to be the last image to be removed from the cache (if maxCacheSize is exceeded).
 	 * @param {number} maxCacheSize - The maximum number of images to keep in the cache.
 	 */
-	constructor(maxCacheSize = 15) {
+	constructor(maxCacheSize = 6) {
 		/**
 		 * @typedef {object} ArtCacheObj
 		 * @property {GdiBitmap} image - The GDI+ bitmap image object cached.
@@ -47,9 +47,9 @@ class ArtCache {
 		/** @private @type {number} The maximum number of images that can be stored in the primary cache. */
 		this.cacheMaxSize = maxCacheSize;
 		/** @private @type {number} The maximum number of images that can be stored in the secondary cache. */
-		this.cacheMaxSize2 = maxCacheSize;
+		this.cacheMaxSize2 = Math.min(maxCacheSize, 4);
 		/** @private @type {number} The maximum number of images that can be stored in the tertiary cache. */
-		this.cacheMaxSize3 = maxCacheSize;
+		this.cacheMaxSize3 = Math.min(maxCacheSize, 4);
 
 		/** @private @type {number} The maximum width an image can be displayed. */
 		this.imgMaxWidth = SCALE(1440);
@@ -475,17 +475,49 @@ class BackgroundImage {
 			img.scaledH = h;
 			img.scaledMode = scale;
 			img.masked = null;
+			img.bakedPlain = null;
+			img.bakedMasked = null;
 		}
 
 		if (mask && !img.masked) {
 			img.masked = MaskImage(img.scaled, 0, maskOffsetY, img.scaled.Width, img.scaled.Height - maskHeight);
+			img.bakedMasked = null;
 		}
 
 		const finalImage = mask && img.masked ? img.masked : img.scaled;
 
-		if (finalImage) {
-			gr.DrawImage(finalImage, x, y, w, h, 0, 0, finalImage.Width, finalImage.Height, 0, opacity);
+		if (!finalImage) return;
+
+		const fw = finalImage.Width;
+		const fh = finalImage.Height;
+
+		if (opacity >= 255) {
+			gr.DrawImage(finalImage, x, y, w, h, 0, 0, fw, fh);
+			return;
 		}
+
+		// * BAKED OPACITY * //
+		// Drawing with an opacity argument makes GDI+ run a ColorMatrix over every pixel on every paint,
+		// which is very slow for panel-sized images. Bake the opacity into a cached copy once,
+		// then draw that copy without the opacity argument.
+		const bakedKey = mask && img.masked ? 'bakedMasked' : 'bakedPlain';
+		let baked = img[bakedKey];
+
+		if (!baked || baked.opacity !== opacity) {
+			try {
+				const bakedImg = gdi.CreateImage(fw, fh);
+				const g = bakedImg.GetGraphics();
+				g.DrawImage(finalImage, 0, 0, fw, fh, 0, 0, fw, fh, 0, opacity);
+				bakedImg.ReleaseGraphics(g);
+				baked = img[bakedKey] = { image: bakedImg, opacity };
+			}
+			catch (e) {
+				gr.DrawImage(finalImage, x, y, w, h, 0, 0, fw, fh, 0, opacity);
+				return;
+			}
+		}
+
+		gr.DrawImage(baked.image, x, y, w, h, 0, 0, fw, fh);
 	}
 
 	/**
@@ -1291,7 +1323,8 @@ class Hyperlink {
 	 */
 	updateDimensions() {
 		try {
-			const measureStringScratchImg = gdi.CreateImage(1000, 200);
+			if (!Hyperlink._measureImg) Hyperlink._measureImg = gdi.CreateImage(1, 1);
+			const measureStringScratchImg = Hyperlink._measureImg;
 			const gr = measureStringScratchImg.GetGraphics();
 			const dimensions = gr.MeasureString(this.text, this.font, 0, 0, 0, 0);
 			this.h = Math.ceil(dimensions.Height) + 1;
@@ -3330,6 +3363,10 @@ class WaveformBar {
 			return;
 		}
 
+		// * Pills design gets a taller drawing area; other designs keep the theme's height
+		const wantH = grm.ui.seekbarHeight * (this.preset.barDesign === 'pills' ? (grSet.layout === 'default' ? 1.6 : 1.25) : 1);
+		if (this.h !== wantH) this.h = wantH;
+
 		if (this.current.length === 0) {
 			this.drawBarInfo(gr);
 			return;
@@ -3356,6 +3393,13 @@ class WaveformBar {
 		let pastIndex = 0;
 
 		gr.SetSmoothingMode(SmoothingMode.AntiAlias);
+
+		// * Pills design: rounded, spaced bars (falls back to "bars" while the visualizer is shown)
+		if (this.preset.barDesign === 'pills' && !this.visualizer) {
+			this.drawBarDesignPills(gr);
+			if (!this.pillTimer) this.drawBarAnimation();
+			return;
+		}
 
 		for (let n = 0; n < this.current.length; n++) {
 			const frame = this.current[n];
@@ -3407,7 +3451,8 @@ class WaveformBar {
 			waveform: () => this.drawBarDesignWaveform(gr),
 			bars:     () => this.drawBarDesignBars(gr),
 			halfbars: () => this.drawBarDesignHalfbars(gr),
-			dots:     () => this.drawBarDesignDots(gr)
+			dots:     () => this.drawBarDesignDots(gr),
+			pills:    () => this.drawBarDesignBars(gr)
 		};
 
 		drawBarDesign[this.preset.barDesign]();
@@ -3523,6 +3568,248 @@ class WaveformBar {
 	}
 
 	/**
+	 * Draws the waveform bar in "pills" design: fewer, rounded, evenly spaced bars,
+	 * played part in the front color and the rest faded.
+	 * @param {GdiGraphics} gr - The GDI graphics object.
+	 */
+	drawBarDesignPills(gr) {
+		const size = this.ui.sizeBars || 3;
+		const pillW = Math.max(3, Math.round(SCALE(2.2 + size)));
+		const gap = Math.max(2, Math.round(pillW * 0.75));
+		const count = Math.max(1, Math.floor((this.w + gap) / (pillW + gap)));
+		const maxH = this.h * 0.95;
+
+		// * Bucket the frames into one height per pill, cached until data or size changes
+		let heights;
+		const cache = this.pillCache;
+		if (cache && cache.src === this.current && cache.count === count && cache.h === this.h) {
+			heights = cache.heights;
+		} else {
+			const len = this.current.length;
+			heights = new Array(count);
+			for (let i = 0; i < count; i++) {
+				const start = Math.floor(i * len / count);
+				const end = Math.max(start + 1, Math.floor((i + 1) * len / count));
+				let sum = 0;
+				let peak = 0;
+				let n = 0;
+				for (let j = start; j < end && j < len; j++) {
+					const v = Math.abs(this.current[j]) || 0;
+					sum += v;
+					if (v > peak) peak = v;
+					n++;
+				}
+				heights[i] = n ? (sum / n) * 0.6 + peak * 0.4 : 0;
+			}
+
+			// * Stretch the contrast: loud, compressed songs would otherwise give near-equal bars.
+			// * Blend a linear stretch (quietest 5% -> minimum, loudest -> full) with each bar's rank,
+			// * so quiet parts stay low and loud parts still show their own ups and downs.
+			const sorted = heights.slice().sort((a, b) => a - b);
+			const lo = sorted[Math.floor(count * 0.05)] || 0;
+			const hi = sorted[count - 1] || 1;
+			const range = Math.max(hi - lo, 1e-6);
+			const minH = Math.max(pillW, maxH * 0.14);
+			const rankOf = (v) => {
+				let a = 0;
+				let b = count;
+				while (a < b) {
+					const m = (a + b) >> 1;
+					if (sorted[m] < v) a = m + 1; else b = m;
+				}
+				return count > 1 ? a / (count - 1) : 1;
+			};
+			for (let i = 0; i < count; i++) {
+				const linear = Math.min(1, Math.max(0, (heights[i] - lo) / range));
+				const norm = 0.4 * linear + 0.6 * rankOf(heights[i]);
+				heights[i] = minH + Math.pow(norm, 1.2) * (maxH - minH);
+			}
+			this.pillCache = { src: this.current, count, h: this.h, heights };
+		}
+
+		const totalW = count * pillW + (count - 1) * gap;
+		const startX = this.x + (this.w - totalW) / 2;
+		const osuWave = grm.ui && grm.ui.isCoverBgOsu && grm.ui.isCoverBgOsu() ? grm.colorStyles.osuWaveform : null;
+		const colorFront = grCol.waveformBarFillFront;
+		const colorBack = RGBtoRGBA(colorFront, Math.round((GetAlpha(colorFront) || 255) * (osuWave ? 0.46 : 0.35)));
+		const shadowFront = osuWave ? osuWave.shadow : 0;
+		const shadowBack = osuWave ? RGBtoRGBA(osuWave.shadow, Math.round(GetAlpha(osuWave.shadow) * 0.62)) : 0;
+		const arc = Math.floor(pillW / 2);
+
+		const step = pillW + gap;
+
+		// * Pre-render static front & back waveform strips once per track/size/color so every on_paint
+		// * (60fps playhead & playlist scrolling at the monitor refresh rate) only blits the static sides + draws ~13 active pills.
+		const pad = 2;
+		const imgX = Math.floor(startX) - pad;
+		const imgY = Math.floor(this.y - this.h / 2) - pad;
+		const imgW = Math.ceil(startX + totalW) - imgX + pad;
+		const imgH = Math.ceil(this.h) + pad * 2 + 2;
+		const bmp = this.pillBitmaps;
+		if (!bmp || bmp.heights !== heights || bmp.colorFront !== colorFront || bmp.colorBack !== colorBack ||
+			bmp.shadowFront !== shadowFront || bmp.shadowBack !== shadowBack ||
+			bmp.imgX !== imgX || bmp.imgY !== imgY || bmp.imgW !== imgW || bmp.imgH !== imgH ||
+			bmp.pillW !== pillW || bmp.gap !== gap || bmp.startX !== startX || bmp.y !== this.y) {
+			const renderStrip = (col, shCol) => {
+				if (imgW < 1 || imgH < 1) return null;
+				const img = gdi.CreateImage(imgW, imgH);
+				const g = img.GetGraphics();
+				g.SetSmoothingMode(SmoothingMode.AntiAlias);
+				for (let i = 0; i < count; i++) {
+					const h = heights[i];
+					const lx = (startX + i * step) - imgX;
+					const ly = (this.y - h / 2) - imgY;
+					const r = Math.min(arc, h / 2);
+					if (shCol) {
+						try {
+							g.FillRoundRect(lx, ly + 1, pillW, h, r, r, shCol);
+						} catch (e) {
+							g.FillSolidRect(lx, ly + 1, pillW, h, shCol);
+						}
+					}
+					try {
+						g.FillRoundRect(lx, ly, pillW, h, r, r, col);
+					} catch (e) {
+						g.FillSolidRect(lx, ly, pillW, h, col);
+					}
+				}
+				img.ReleaseGraphics(g);
+				return img;
+			};
+			if (bmp) {
+				if (bmp.front && typeof bmp.front.Dispose === 'function') bmp.front.Dispose();
+				if (bmp.back && typeof bmp.back.Dispose === 'function') bmp.back.Dispose();
+			}
+			this.pillBitmaps = {
+				heights, colorFront, colorBack, shadowFront, shadowBack, imgX, imgY, imgW, imgH, pillW, gap, startX, y: this.y,
+				front: renderStrip(colorFront, shadowFront),
+				back: renderStrip(colorBack, shadowBack)
+			};
+		}
+
+		// * Blend two ARGB colors; t = 0 gives a, t = 1 gives b
+		const lerpColor = (a, b, t) => {
+			const ch = (shift) => Math.round(((a >>> shift) & 255) + ((((b >>> shift) & 255) - ((a >>> shift) & 255)) * t));
+			return ((ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)) >>> 0;
+		};
+
+		// * Flow around the playhead:
+		// * - a soft color edge spread over several pills, moving continuously (no per-pill on/off rhythm)
+		// * - a gentle swell that travels with the playhead, with a slow ripple running through it
+		const SOFT_EDGE = 3.0;   // * Width of the color transition, in pills
+		const SWELL = 0.16;      // * Extra height at the playhead (16%)
+		const SWELL_WIDTH = 1.8; // * Swell spread, in pills
+		const REACH = 6;         // * Pills beyond this distance are drawn normally
+		const phase = (Date.now() % 100000) * 0.0055; // * Ripple phase, roughly one cycle per second
+		const playing = fb.IsPlaying && !fb.IsPaused;
+
+		const { front: pillImgFront, back: pillImgBack } = this.pillBitmaps;
+		let dynStart = 0;
+		let dynEnd = count - 1;
+		if (pillImgFront && pillImgBack) {
+			const activeRadius = playing ? REACH : (SOFT_EDGE / 2 + 0.5);
+			const playheadIdx = (this.currX - startX - pillW / 2) / step;
+			dynStart = Math.max(0, Math.floor(playheadIdx - activeRadius));
+			dynEnd = Math.min(count - 1, Math.ceil(playheadIdx + activeRadius));
+
+			if (dynStart > 0) {
+				const leftCut = Clamp(Math.floor((startX + dynStart * step - gap * 0.5) - imgX), 0, imgW);
+				if (leftCut > 0) {
+					gr.DrawImage(pillImgFront, imgX, imgY, leftCut, imgH, 0, 0, leftCut, imgH);
+				}
+			}
+			if (dynEnd < count - 1) {
+				const rightCut = Clamp(Math.ceil((startX + dynEnd * step + pillW + gap * 0.5) - imgX), 0, imgW);
+				const rw = imgW - rightCut;
+				if (rw > 0) {
+					gr.DrawImage(pillImgBack, imgX + rightCut, imgY, rw, imgH, rightCut, 0, rw, imgH);
+				}
+			}
+		}
+
+		for (let i = dynStart; i <= dynEnd; i++) {
+			const x = startX + i * step;
+			const dd = (x + pillW / 2 - this.currX) / step; // * Distance from the playhead in pills (negative = played)
+			let h = heights[i];
+			let color;
+			let shCol = 0;
+
+			if (dd <= -SOFT_EDGE / 2) {
+				color = colorFront;
+				shCol = shadowFront;
+			} else if (dd >= SOFT_EDGE / 2) {
+				color = colorBack;
+				shCol = shadowBack;
+			} else {
+				const t = 0.5 - dd / SOFT_EDGE; // * Linear across the edge, so the motion never pauses
+				color = lerpColor(colorBack, colorFront, t);
+				if (shadowFront || shadowBack) shCol = lerpColor(shadowBack, shadowFront, t);
+			}
+
+			if (playing && Math.abs(dd) < REACH) {
+				const bump = Math.exp(-(dd * dd) / (2 * SWELL_WIDTH * SWELL_WIDTH));
+				const ripple = 0.75 + 0.25 * Math.sin(phase - dd * 0.9);
+				h = Math.min(this.h, h * (1 + SWELL * bump * ripple));
+			}
+
+			const y = this.y - h / 2;
+			const r = Math.min(arc, h / 2);
+			if (shCol) {
+				try {
+					gr.FillRoundRect(x, y + 1, pillW, h, r, r, shCol);
+				} catch (e) {
+					gr.FillSolidRect(x, y + 1, pillW, h, shCol);
+				}
+			}
+			try {
+				gr.FillRoundRect(x, y, pillW, h, r, r, color);
+			} catch (e) {
+				gr.FillSolidRect(x, y, pillW, h, color);
+			}
+		}
+
+		this.pillGeom = { startX, step, pillW, count, reach: REACH };
+		this.startPillAnimation();
+	}
+
+	/**
+	 * Keeps the area around the playhead animating by repainting only that small region at ~60 fps.
+	 * GDI+ drops to ~30 fps when drawing is too slow for that, see isGdiSceneFast().
+	 */
+	startPillAnimation() {
+		if (this.pillTimer || !fb.IsPlaying || fb.IsPaused || !this.pillGeom || !fb.PlaybackLength) return;
+
+		const length = fb.PlaybackLength;
+		let skipped = false;
+
+		this.pillTimer = setInterval(() => {
+			const g = this.pillGeom;
+			if (!fb.IsPlaying || fb.IsPaused || !g || this.preset.barDesign !== 'pills' ||
+				grSet.seekbar !== 'waveformbar' || this.visualizer || !this.current.length || fb.PlaybackLength !== length) {
+				this.stopPillAnimation(); // * The next paint restarts it (e.g. after a track change)
+				return;
+			}
+			skipped = !D2D && !skipped && !grm.ui.isGdiSceneFast(); // * Every other frame
+			if (skipped) return;
+			const currX = this.x + this.w * ((fb.PlaybackTime / fb.PlaybackLength) || 0);
+			const left = Math.max(this.x, currX - (g.reach + 1) * g.step);
+			const right = Math.min(this.x + this.w, currX + (g.reach + 1) * g.step);
+			const pad = SCALE(2);
+			window.RepaintRect(Math.floor(left - pad), Math.floor(this.y - this.h / 2 - pad), Math.ceil(right - left + pad * 2), Math.ceil(this.h + pad * 2));
+		}, FPS._60);
+	}
+
+	/**
+	 * Stops the pill animation timer.
+	 */
+	stopPillAnimation() {
+		if (this.pillTimer) {
+			clearInterval(this.pillTimer);
+			this.pillTimer = null;
+		}
+	}
+
+	/**
 	 * Draws the progress line on the waveform bar.
 	 * @param {GdiGraphics} gr - The GDI graphics object.
 	 */
@@ -3575,7 +3862,7 @@ class WaveformBar {
 			if (this.visualizer) {
 				this.throttlePaint();
 			}
-			else if (this.current.length && (this.prepaint || this.preset.paintMode === 'partial' || this.preset.indicator)) {
+			else if (this.current.length && (this.prepaint || this.preset.paintMode === 'partial' || this.preset.indicator || this.preset.barDesign === 'pills')) {
 				const paintRect = this.setPaintRect(this.time);
 				this.throttlePaintRect(paintRect.x, paintRect.y, paintRect.width, paintRect.height);
 			}
@@ -4027,7 +4314,8 @@ class WaveformBar {
 			waveform: this.ui.sizeWave,
 			bars:     this.ui.sizeBars,
 			dots:     this.ui.sizeDots,
-			halfbars: this.ui.sizeHalf
+			halfbars: this.ui.sizeHalf,
+			pills:    this.ui.sizeBars
 		};
 
 		return barWidth[this.preset.barDesign] || 1;
@@ -4338,6 +4626,7 @@ class WaveformBar {
 	 * Resets the state of the waveform bar.
 	 */
 	reset() {
+		this.stopPillAnimation();
 		this.current = [];
 		this.cache = null;
 		this.time = 0;
@@ -4395,7 +4684,7 @@ class WaveformBar {
 	 * @returns {{ x: number, y: number, width: number, height: number }} The object containing the dimensions of the rectangle to be painted.
 	 */
 	setPaintRect(time) {
-		const widerModesScale = ['bars', 'halfbars'].includes(this.preset.barDesign) ? 2 : 1;
+		const widerModesScale = ['bars', 'halfbars', 'pills'].includes(this.preset.barDesign) ? 2 : 1;
 		const barW = Math.ceil(Math.max(this.w / this.current.length, SCALE(2))) * widerModesScale;
 		const currX = this.x + (this.w * time / fb.PlaybackLength);
 
@@ -4450,7 +4739,8 @@ class WaveformBar {
 	 * @param {number} y - The y-coordinate.
 	 */
 	setY(y) {
-		this.y = y + SCALE(10);
+		// * Pills in roomy lower bar: seekbarY is the waveform's top edge, so center it at y + h / 2
+		this.y = (grm.ui && grm.ui.isRoomyLowerBar && grm.ui.isRoomyLowerBar()) ? Math.round(y + this.h * 0.5) : y + SCALE(10);
 	}
 
 	/**
@@ -4482,7 +4772,9 @@ class WaveformBar {
 	 * @returns {boolean} True or false.
 	 */
 	trace(x, y) {
-		return (x >= this.x && y >= this.y && x <= this.x + this.w && y <= this.y + this.h);
+		// * Pills are drawn centered on this.y, so the whole visible height must be clickable
+		const top = this.preset.barDesign === 'pills' ? this.y - this.h * 0.5 : this.y;
+		return (x >= this.x && y >= top && x <= this.x + this.w && y <= this.y + this.h);
 	}
 
 	/**

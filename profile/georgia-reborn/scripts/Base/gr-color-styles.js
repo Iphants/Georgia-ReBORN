@@ -158,6 +158,881 @@ class ColorStyles {
 	}
 
 	/**
+	 * Creates the osu!-style cover background used in place of the blended image. Two kinds:
+	 * - Normal: the cover at full window resolution, covered by a veil tinted with the cover's main color.
+	 *   How much of it is cropped depends on the Fit setting: 'fill' (blurred by the Blur setting), 'fit' or 'auto'.
+	 * - Duotone (see grm.ui.useOsuDuotoneBackdrop()): a two-color print of the cover, see _buildDuotoneCoverBg().
+	 *
+	 * Also keeps the layers in `this.coverBgParts`, sets `grm.ui.coverBgKey` and adapts the text colors to the new
+	 * background (adaptOsuBarColors). Runs when the cover, window size, panel or a setting changes, not on every paint.
+	 * @param {GdiBitmap} image - The album art.
+	 * @param {number} imageW - The window width.
+	 * @param {number} imageH - The window height.
+	 * @returns {GdiBitmap|null} The background image.
+	 * @private
+	 */
+	_formatCoverBgImage(image, imageW, imageH) {
+		try {
+			const profile = grm.debug.showDebugTiming || grCfg.settings.showDebugPerformanceOverlay;
+			grm.debug.setDebugProfile(profile, 'create', 'osu bg');
+			OsuCrop.resetTiming();
+
+			// * Crop to fill the window. On covers taller than the window, OsuCrop picks which part stays visible.
+			const imgRatio = image.Width / image.Height;
+			const winRatio = imageW / imageH;
+			let sx = 0;
+			let sy = 0;
+			let srcW = image.Width;
+			let srcH = image.Height;
+			if (imgRatio > winRatio) {
+				srcW = Math.round(image.Height * winRatio);
+				sx = Math.round((image.Width - srcW) / 2);
+			} else {
+				srcH = Math.round(image.Width / winRatio);
+				sy = Math.round(OsuCrop.startY(grm.ui.initMetadb(), image, srcH)); // * Subject a bit above the middle: the lower bar covers the bottom
+			}
+
+			const veilColor = this.getCoverVeilColor(image, sx, sy, srcW, srcH);
+			const makePart = (scale, blur, veilAlpha) => {
+				const w = Math.max(1, Math.round(imageW * scale));
+				const h = Math.max(1, Math.round(imageH * scale));
+				const img = gdi.CreateImage(w, h);
+				let g = img.GetGraphics();
+				// * Full-size layer: best resampling, drawn edge to edge (an offset would shift it by a pixel)
+				g.SetInterpolationMode(scale >= 1 ? InterpolationMode.HighQualityBicubic : InterpolationMode.HighQualityBilinear);
+				if (scale >= 1) g.DrawImage(image, 0, 0, w, h, sx, sy, srcW, srcH);
+				else g.DrawImage(image, -1, -1, w + 2, h + 2, sx, sy, srcW, srcH);
+				img.ReleaseGraphics(g);
+				const r = Math.max(0, Math.round(blur * scale));
+				if (r > 0) img.StackBlur(r);
+				g = img.GetGraphics();
+				g.FillSolidRect(0, 0, w, h, RGBtoRGBA(veilColor, Clamp(veilAlpha, 0, 255)));
+				img.ReleaseGraphics(g);
+				return img;
+			};
+
+			// * Fit: the whole cover centered (far less zoom, so it stays sharp) over a blurred fill of itself,
+			// * its edges fading into the fill so there are no hard lines. The Blur setting applies to Fill only.
+			// * With a zoom between fit and fill (Auto), the cover gets wider than in Fit and only its overflow is cropped,
+			// * at the same crop position as Fill.
+			const makeFitPart = (veilAlpha, zoom) => {
+				const w = imageW;
+				const h = imageH;
+				const out = gdi.CreateImage(w, h);
+
+				const fw = Math.max(1, Math.round(w * 0.25));
+				const fh = Math.max(1, Math.round(h * 0.25));
+				const fill = gdi.CreateImage(fw, fh);
+				let g = fill.GetGraphics();
+				g.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+				g.DrawImage(image, -1, -1, fw + 2, fh + 2, sx, sy, srcW, srcH);
+				fill.ReleaseGraphics(g);
+				fill.StackBlur(14);
+
+				const s = zoom || Math.min(w / image.Width, h / image.Height);
+				const cw = Math.max(1, Math.min(w, Math.round(image.Width * s)));
+				const ch = Math.max(1, Math.min(h, Math.round(image.Height * s)));
+				const cx = Math.round((w - cw) / 2);
+				const cy = Math.round((h - ch) / 2);
+				const csw = Math.min(image.Width, cw / s);
+				const csh = Math.min(image.Height, ch / s);
+				const csx = (image.Width - csw) / 2;
+				const csy = csh < image.Height ? OsuCrop.startY(grm.ui.initMetadb(), image, csh) : 0;
+				const cover = gdi.CreateImage(cw, ch);
+				const cg = cover.GetGraphics();
+				cg.SetInterpolationMode(InterpolationMode.HighQualityBicubic);
+				cg.DrawImage(image, 0, 0, cw, ch, csx, csy, csw, csh);
+				cover.ReleaseGraphics(cg);
+
+				// * Mask: black keeps, white hides. Fade only the edges that do not touch the window edge.
+				const mask = gdi.CreateImage(cw, ch);
+				const mg = mask.GetGraphics();
+				mg.FillSolidRect(0, 0, cw, ch, 0xff000000);
+				const fx = Math.max(1, Math.round(cw * 0.1));
+				const fy = Math.max(1, Math.round(ch * 0.1));
+				const hide = 0xffffffff;
+				const keep = 0x00ffffff;
+				if (cx > 1) {
+					mg.FillGradRect(0, 0, fx + 1, ch, 0, hide, keep, 1);
+					mg.FillGradRect(cw - fx - 1, 0, fx + 1, ch, 0, keep, hide, 1);
+				}
+				if (cy > 1) {
+					mg.FillGradRect(0, 0, cw, fy + 1, 90, hide, keep, 1);
+					mg.FillGradRect(0, ch - fy - 1, cw, fy + 1, 90, keep, hide, 1);
+				}
+				mask.ReleaseGraphics(mg);
+				cover.ApplyMask(mask);
+
+				g = out.GetGraphics();
+				g.SetInterpolationMode(InterpolationMode.Bilinear);
+				g.DrawImage(fill, -2, -2, w + 4, h + 4, 0, 0, fw, fh);
+				g.DrawImage(cover, cx, cy, cw, ch, 0, 0, cw, ch);
+				g.FillSolidRect(0, 0, w, h, RGBtoRGBA(veilColor, Clamp(veilAlpha, 0, 255)));
+				out.ReleaseGraphics(g);
+				if (typeof fill.Dispose === 'function') fill.Dispose();
+				if (typeof cover.Dispose === 'function') cover.Dispose();
+				if (typeof mask.Dispose === 'function') mask.Dispose();
+				return out;
+			};
+
+			// * Auto: as much zoom as looks good, between Fit (whole cover) and Fill (window covered):
+			// * - at most 2x enlargement, more turns blurry;
+			// * - the biggest detected face at most 28% of the window height, so close-ups don't turn into a giant face;
+			// * - no face found (stylised close-ups, back views, no people): at least 72% of the cover height stays visible.
+			// * Close to Fill it just fills; otherwise the cover is shown wider than Fit over its blurred fill.
+			const fillScale = Math.max(imageW / image.Width, imageH / image.Height);
+			const fitScale = Math.min(imageW / image.Width, imageH / image.Height);
+			const mode = grSet.styleCoverBgOsuFit || 'auto';
+			let zoom = mode === 'fit' ? fitScale : fillScale;
+			if (mode === 'auto') {
+				const faces = OsuCrop.faces(grm.ui.initMetadb(), image);
+				const faceH = faces.reduce((m, f) => Math.max(m, f[3]), 0) * image.Height;
+				zoom = Math.min(zoom, 2);
+				zoom = Math.min(zoom, faceH > 0 ? imageH * 0.28 / faceH : imageH / (image.Height * 0.72));
+				// * Multi-row group covers: if detected faces span vertically taller than the crop window,
+				// * ease zoom out just enough (up to 88% height) so upper and lower rows both stay in frame.
+				if (faces.length >= 2) {
+					let minY = 1, maxY = 0;
+					for (const f of faces) {
+						if (f[1] < minY) minY = f[1];
+						if (f[1] + f[3] > maxY) maxY = f[1] + f[3];
+					}
+					const neededFrac = Math.min(0.88, (maxY - minY) + 0.08);
+					zoom = Math.min(zoom, imageH / (image.Height * neededFrac));
+				}
+				zoom = Math.max(fitScale, zoom);
+				if (zoom >= fillScale * 0.97) zoom = fillScale;
+			}
+			const useFit = zoom < fillScale;
+			if (grCfg.settings.showDebugThemeLog) {
+				console.log(`osu bg => cover ${image.Width}x${image.Height}, fill zoom ${fillScale.toFixed(2)}x, mode ${mode} -> zoom ${zoom.toFixed(2)}x (${useFit ? 'fit' : 'fill'})`);
+			}
+
+			const disposeParts = (parts) => {
+				if (!parts) return;
+				if (parts.sharp && typeof parts.sharp.Dispose === 'function') parts.sharp.Dispose();
+				if (parts.frost && typeof parts.frost.Dispose === 'function') parts.frost.Dispose();
+				if (parts.flat && typeof parts.flat.Dispose === 'function') parts.flat.Dispose();
+				if (parts.sample && typeof parts.sample.Dispose === 'function') parts.sample.Dispose();
+			};
+
+			// * Showcase / Details / Biography mode: render a cohesive 3-stop duotone print backdrop graded to the cover's
+			// * true chromatic ink hue so sharp album art, disc art, and reading panels never collide with a duplicate sharp cover.
+			if (grm.ui.useOsuDuotoneBackdrop()) {
+				const duotone = this._buildDuotoneCoverBg(image, imageW, imageH, sx, sy, srcW, srcH);
+				if (duotone) {
+					disposeParts(this.coverBgParts);
+					this.coverBgParts = duotone;
+					const layout = grm.ui.getCoverBgFrostLayout();
+					grm.ui.coverBgKey = `${layout.top}|${layout.lower}|${layout.panelX}|${layout.panel}|${grm.ui.displayBiography ? 'art-bio' : 'art'}`;
+					const out = this.composeCoverBg(layout);
+					if (out) this.adaptOsuBarColors(out);
+					grm.debug.setDebugProfile(false, 'print', 'osu bg');
+					OsuCrop.showTiming();
+					return out;
+				}
+			}
+
+			// * Sharp part shows in open areas, frosted part sits behind text (panels, lower bar) like osu!'s panels
+			const frostVal = Clamp(grSet.styleCoverBgOsuFrost || 0, 0, 255);
+			const frostRatio = Clamp(frostVal / 225, 0, 1);
+			const frostScale = frostRatio > 0 && frostRatio <= 0.65 ? 0.5 : 0.25;
+			const frostBlur = frostVal > 0 ? Math.max(4, Math.round(52 * frostRatio * frostRatio)) : 0;
+			disposeParts(this.coverBgParts);
+			this.coverBgParts = {
+				w: imageW,
+				h: imageH,
+				sharp: useFit ?
+					makeFitPart(grSet.styleCoverBgOsuDim, zoom) :
+					makePart(1, grSet.styleCoverBgOsuBlur || 0, grSet.styleCoverBgOsuDim), // * Full resolution: half-res + upscale looked blocky
+				frost: frostVal > 0 ? makePart(frostScale, frostBlur, frostVal) : null
+			};
+			const layout = grm.ui.getCoverBgFrostLayout();
+			grm.ui.coverBgKey = `${layout.top}|${layout.lower}|${layout.panelX}|${layout.panel}|bg`;
+			const out = this.composeCoverBg(layout);
+			if (out) this.adaptOsuBarColors(out);
+
+			grm.debug.setDebugProfile(false, 'print', 'osu bg');
+			OsuCrop.showTiming();
+			return out;
+		}
+		catch (e) {
+			console.log('>>> Error => _formatCoverBgImage failed!', e);
+			return null;
+		}
+	}
+
+	/**
+	 * Builds a crisp 3-stop risograph / editorial duotone print backdrop for osu! mode. Used when
+	 * "Show album art on the left" is enabled and in the Details and Biography panels
+	 * (see grm.ui.useOsuDuotoneBackdrop()). Keeps the shapes of the cover with only a light blur,
+	 * picks the cover's dominant ink hue (ignoring muddy, desaturated beige/skin tones) and lifts the shadow ink
+	 * of bright covers into a clean pastel range, so dark spots don't look like gray-brown stains.
+	 * @param {GdiBitmap} image - Source album art.
+	 * @param {number} imageW - Window width.
+	 * @param {number} imageH - Window height.
+	 * @param {number} sx - Crop X.
+	 * @param {number} sy - Crop Y.
+	 * @param {number} srcW - Crop width.
+	 * @param {number} srcH - Crop height.
+	 * @returns {{w: number, h: number, sharp: GdiBitmap, frost: GdiBitmap}|null}
+	 * @private
+	 */
+	_buildDuotoneCoverBg(image, imageW, imageH, sx, sy, srcW, srcH) {
+		try {
+			const srcStats = this.sampleRegionLuma(image, sx, sy, srcW, srcH);
+			const meanL = srcStats ? srcStats.mean : 0.45;
+			const isBright = meanL >= 0.56;
+
+			// * 1. Pick the cover's true dominant chromatic ink hue from a tiny 48x48 sample of the full cover,
+			// *    favoring vivid intentional artwork colors and penalizing pale beige/skin tones so warm pastel
+			// *    covers get clean rose/blue ink instead of muddy brown-gray.
+			let inkH = 215;
+			let inkS = 14;
+			try {
+				const hSample = gdi.CreateImage(48, 48);
+				if (hSample) {
+					const hg = hSample.GetGraphics();
+					hg.SetInterpolationMode(InterpolationMode.Bilinear);
+					hg.DrawImage(image, 0, 0, 48, 48, 0, 0, image.Width, image.Height);
+					hSample.ReleaseGraphics(hg);
+					const hData = typeof hSample.GetPixelData === 'function' ? hSample.GetPixelData('rgba32') : null;
+					if (hData && hData.length >= 48 * 48 * 4) {
+						const hStride = Math.floor(hData.length / 48);
+						const bins = new Float32Array(36);
+						const satSum = new Float32Array(36);
+						const wSum = new Float32Array(36);
+						for (let y = 0; y < 48; y++) {
+							const row = y * hStride;
+							for (let x = 0; x < 48; x++) {
+								const o = row + x * 4;
+								const r = hData[o], g = hData[o + 1], b = hData[o + 2];
+								const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+								const d = mx - mn;
+								if (d < 22) continue;
+								const rf = r / 255, gf = g / 255, bf = b / 255;
+								const l = (mx + mn) / 510;
+								if (l < 0.12 || l > 0.90) continue;
+								const df = d / 255;
+								const s = l > 0.5 ? df / (2 - (mx + mn) / 255) : df / ((mx + mn) / 255);
+								if (s < 0.22) continue;
+								let h = mx === r ? (gf - bf) / df + (gf < bf ? 6 : 0)
+									: mx === g ? (bf - rf) / df + 2
+									: (rf - gf) / df + 4;
+								h = (h * 60 + 360) % 360;
+								let w = df * (0.4 + 0.6 * s);
+								// * Downweight pale peachy-beige skin tones so they don't beat vivid hair/accent hues
+								if (h >= 10 && h <= 38 && l > 0.72) w *= 0.25;
+								const bi = Math.floor(h / 10) % 36;
+								bins[bi] += w;
+								satSum[bi] += s * 100 * w;
+								wSum[bi] += w;
+							}
+						}
+						let bestI = -1, bestV = 0;
+						for (let i = 0; i < 36; i++) {
+							const v = 0.25 * bins[(i + 35) % 36] + 0.50 * bins[i] + 0.25 * bins[(i + 1) % 36];
+							if (v > bestV) { bestV = v; bestI = i; }
+						}
+						if (bestI >= 0 && bestV > 0.1) {
+							inkH = (bestI + 0.5) * 10;
+							inkS = wSum[bestI] > 0 ? satSum[bestI] / wSum[bestI] : 45;
+						}
+					}
+				}
+			} catch (e) {
+				const accent = grCol.primary !== undefined ? grCol.primary : grCol.bg;
+				const hsl = RGBtoHSL(GetRed(accent), GetGreen(accent), GetBlue(accent));
+				inkH = hsl.h;
+				inkS = hsl.s;
+			}
+
+			// * 2. Clean 3-stop risograph/silkscreen tonal ramp (vivid airy ink on bright covers, rich deep ink on dark)
+			const c0 = isBright
+				? HSLtoRGB(inkH, Clamp(Math.round(inkS * 0.74), 30, 58), 64)
+				: HSLtoRGB(inkH, Clamp(Math.round(inkS * 0.65), 22, 48), 9);
+			const c1 = isBright
+				? HSLtoRGB(inkH, Clamp(Math.round(inkS * 0.56), 22, 44), 82)
+				: HSLtoRGB(inkH, Clamp(Math.round(inkS * 0.76), 28, 58), 23);
+			const c2 = isBright
+				? HSLtoRGB(inkH, Clamp(Math.round(inkS * 0.26), 8, 20), 95)
+				: HSLtoRGB(inkH, Clamp(Math.round(inkS * 0.58), 20, 44), 44);
+
+			// * 3. Work at 1/2 resolution with a light blur (about 0.45% of the window width on screen) so silhouettes stay sharp
+			const bw = Math.max(64, Math.round(imageW / 2) & ~3);
+			const bh = Math.max(36, Math.round(imageH / 2));
+			const work = gdi.CreateImage(bw, bh);
+			let wg = work.GetGraphics();
+			wg.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+			wg.DrawImage(image, -1, -1, bw + 2, bh + 2, sx, sy, srcW, srcH);
+			work.ReleaseGraphics(wg);
+
+			const bokehR = Math.max(2, Math.round(bw * 0.0045));
+			work.StackBlur(bokehR);
+
+			let duoSmall = null;
+			if (typeof work.GetPixelData === 'function' && typeof gdi.CreateImageFromPixelData === 'function') {
+				const data = work.GetPixelData('bgra32');
+				if (data && data.length >= bw * bh * 4) {
+					const stride = Math.floor(data.length / bh);
+					// * Gentle percentiles (p04..p95) preserve sculptural silhouette without crushing small dark stickers into blotches
+					const hist = new Uint32Array(256);
+					let samples = 0;
+					for (let y = 0; y < bh; y += 2) {
+						const row = y * stride;
+						for (let x = 0; x < bw; x += 2) {
+							const o = row + x * 4;
+							const lum = (29 * data[o] + 150 * data[o + 1] + 77 * data[o + 2]) >> 8;
+							hist[lum]++;
+							samples++;
+						}
+					}
+					let pLo = 16, pHi = 240, acc = 0;
+					const tLow = samples * 0.04, tHigh = samples * 0.95;
+					for (let i = 0; i < 256; i++) {
+						acc += hist[i];
+						if (acc >= tLow) { pLo = i; break; }
+					}
+					acc = 0;
+					for (let i = 0; i < 256; i++) {
+						acc += hist[i];
+						if (acc >= tHigh) { pHi = i; break; }
+					}
+					const invSpan = 1 / Math.max(64, pHi - pLo);
+
+					const r0 = GetRed(c0), g0 = GetGreen(c0), b0 = GetBlue(c0);
+					const r1 = GetRed(c1), g1 = GetGreen(c1), b1 = GetBlue(c1);
+					const r2 = GetRed(c2), g2 = GetGreen(c2), b2 = GetBlue(c2);
+					const lutR = new Uint8Array(256);
+					const lutG = new Uint8Array(256);
+					const lutB = new Uint8Array(256);
+					for (let i = 0; i < 256; i++) {
+						let u = Clamp((i - pLo) * invSpan, 0, 1);
+						if (isBright) u = Math.pow(u, 0.80);
+						const sCurve = u * u * (3 - 2 * u);
+						const t = 0.48 * sCurve + 0.52 * u;
+						const omt = 1 - t;
+						const w0 = omt * omt;
+						const w1 = 2 * omt * t;
+						const w2 = t * t;
+						lutR[i] = Math.round(w0 * r0 + w1 * r1 + w2 * r2);
+						lutG[i] = Math.round(w0 * g0 + w1 * g1 + w2 * g2);
+						lutB[i] = Math.round(w0 * b0 + w1 * b1 + w2 * b2);
+					}
+
+					const outBuf = new data.constructor(bw * bh * 4);
+					let dst = 0;
+					for (let y = 0; y < bh; y++) {
+						const row = y * stride;
+						for (let x = 0; x < bw; x++) {
+							const o = row + x * 4;
+							const lum = (29 * data[o] + 150 * data[o + 1] + 77 * data[o + 2]) >> 8;
+							outBuf[dst++] = lutB[lum];
+							outBuf[dst++] = lutG[lum];
+							outBuf[dst++] = lutR[lum];
+							outBuf[dst++] = 255;
+						}
+					}
+					try {
+						duoSmall = gdi.CreateImageFromPixelData(outBuf, bw, bh, 'bgra32');
+					} catch (e) {
+						duoSmall = null;
+					}
+				}
+			}
+
+			// * Fallback (without CreateImageFromPixelData): native ApplyMask 2-stop duotone
+			if (!duoSmall) {
+				duoSmall = gdi.CreateImage(bw, bh);
+				const dg = duoSmall.GetGraphics();
+				dg.FillSolidRect(0, 0, bw, bh, c2);
+				const shLayer = gdi.CreateImage(bw, bh);
+				const sg = shLayer.GetGraphics();
+				sg.FillSolidRect(0, 0, bw, bh, c0);
+				shLayer.ReleaseGraphics(sg);
+				shLayer.ApplyMask(work);
+				dg.DrawImage(shLayer, 0, 0, bw, bh, 0, 0, bw, bh);
+				duoSmall.ReleaseGraphics(dg);
+			}
+
+			// * 4. Upscale to exact window size + a soft one-color wash behind the content: over the right side in Biography
+			// *    (text), over the left side otherwise (album art / Details)
+			const sharp = gdi.CreateImage(imageW, imageH);
+			let g = sharp.GetGraphics();
+			g.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+			g.DrawImage(duoSmall, -2, -2, imageW + 4, imageH + 4, 0, 0, bw, bh);
+			const anchorCol = isBright ? c2 : c0;
+			if (grm.ui.displayBiography) {
+				const washX = Math.round(imageW * 0.44);
+				g.FillGradRect(washX, 0, imageW - washX, imageH, 0, RGBtoRGBA(anchorCol, 0), RGBtoRGBA(anchorCol, isBright ? 76 : 96), 1);
+			} else {
+				g.FillGradRect(0, 0, Math.round(imageW * 0.54), imageH, 0, RGBtoRGBA(anchorCol, isBright ? 72 : 94), RGBtoRGBA(anchorCol, 0), 1);
+			}
+			sharp.ReleaseGraphics(g);
+
+			// * 5. Matching frosted duotone layer for lower bar and panels
+			const frostVal = Clamp(grSet.styleCoverBgOsuFrost || 0, 0, 255);
+			let frost = null;
+			if (frostVal > 0) {
+				const fw = Math.max(1, Math.round(imageW * 0.25));
+				const fh = Math.max(1, Math.round(imageH * 0.25));
+				frost = gdi.CreateImage(fw, fh);
+				g = frost.GetGraphics();
+				g.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+				g.DrawImage(duoSmall, -1, -1, fw + 2, fh + 2, 0, 0, bw, bh);
+				frost.ReleaseGraphics(g);
+				frost.StackBlur(5);
+				g = frost.GetGraphics();
+				const frostAlpha = Clamp(Math.round(frostVal * 0.45), 0, 130);
+				if (frostAlpha > 0) g.FillSolidRect(0, 0, fw, fh, RGBtoRGBA(anchorCol, frostAlpha));
+				frost.ReleaseGraphics(g);
+			}
+
+			return { w: imageW, h: imageH, sharp, frost };
+		}
+		catch (e) {
+			console.log('>>> Error => _buildDuotoneCoverBg failed!', e);
+			return null;
+		}
+	}
+
+	/**
+	 * Samples perceptual luminance (BT.601 luma, 0..1) of a rectangle inside a GdiBitmap.
+	 * Downscales to a tiny 24x16 grid (<0.2 ms) so it is safe to run on track change / card build.
+	 * @param {GdiBitmap} img - The bitmap to sample.
+	 * @param {number} rx - Source rect X.
+	 * @param {number} ry - Source rect Y.
+	 * @param {number} rw - Source rect width.
+	 * @param {number} rh - Source rect height.
+	 * @returns {{mean: number, p15: number, p85: number}|null} Luma statistics, or null on failure.
+	 */
+	sampleRegionLuma(img, rx, ry, rw, rh) {
+		if (!img || rw < 1 || rh < 1) return null;
+		const sx = Clamp(Math.floor(rx), 0, Math.max(0, img.Width - 1));
+		const sy = Clamp(Math.floor(ry), 0, Math.max(0, img.Height - 1));
+		const sw = Clamp(Math.ceil(rw), 1, img.Width - sx);
+		const sh = Clamp(Math.ceil(rh), 1, img.Height - sy);
+		const dw = 24;
+		const dh = 16;
+		const tmp = gdi.CreateImage(dw, dh);
+		if (!tmp) return null;
+		try {
+			const g = tmp.GetGraphics();
+			g.SetInterpolationMode(InterpolationMode.Bilinear);
+			g.DrawImage(img, 0, 0, dw, dh, sx, sy, sw, sh);
+			tmp.ReleaseGraphics(g);
+			const data = tmp.GetPixelData('rgba32');
+			if (typeof tmp.Dispose === 'function') tmp.Dispose();
+			if (!data || data.length < dw * dh * 4) return null;
+			const count = dw * dh;
+			const lumas = new Float32Array(count);
+			const stride = Math.floor(data.length / dh);
+			let sum = 0;
+			let idx = 0;
+			for (let y = 0; y < dh; y++) {
+				const row = y * stride;
+				for (let x = 0; x < dw; x++) {
+					const o = row + x * 4;
+					const l = (0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2]) / 255;
+					lumas[idx++] = l;
+					sum += l;
+				}
+			}
+			lumas.sort();
+			return {
+				mean: sum / count,
+				p15: lumas[Math.floor(count * 0.15)],
+				p85: lumas[Math.min(count - 1, Math.floor(count * 0.85))]
+			};
+		} catch (e) {
+			if (typeof tmp.Dispose === 'function') tmp.Dispose();
+			return null;
+		}
+	}
+
+	/**
+	 * Gets a small copy of the osu!-style background with the frost layer drawn in. The sharp bitmap does not contain
+	 * the frost, and its veil can be dark where the cover is bright, so text colors must be picked from both together.
+	 * @param {GdiBitmap} bgImg - The sharp full-window osu! background image.
+	 * @returns {GdiBitmap} The small copy, or the same image when it has no frost layer.
+	 * @private
+	 */
+	_getCoverBgSample(bgImg) {
+		const parts = this.coverBgParts;
+		if (!parts || parts.sharp !== bgImg || !parts.frostLayer || !parts.frostAlpha) return bgImg;
+		if (!parts.sample) {
+			const w = parts.frostLayer.Width;
+			const h = parts.frostLayer.Height;
+			const sample = gdi.CreateImage(w, h);
+			const g = sample.GetGraphics();
+			g.SetInterpolationMode(InterpolationMode.Bilinear);
+			g.DrawImage(bgImg, 0, 0, w, h, 0, 0, bgImg.Width, bgImg.Height);
+			g.DrawImage(parts.frostLayer, 0, 0, w, h, 0, 0, w, h, 0, parts.frostAlpha);
+			sample.ReleaseGraphics(g);
+			parts.sample = sample;
+		}
+		return parts.sample;
+	}
+
+	/**
+	 * Returns BT.601 perceptual luma (0..1) of a packed RGB/ARGB color.
+	 * @param {number} col - Color value.
+	 * @returns {number} Luma in 0..1.
+	 */
+	colorLuma(col) {
+		return (0.299 * GetRed(col) + 0.587 * GetGreen(col) + 0.114 * GetBlue(col)) / 255;
+	}
+
+	/**
+	 * Adapts the text and icon colors in osu! mode directly against the actual composed background pixels
+	 * behind them, so text never vanishes on bright covers whose extracted theme accent happens to be dark or mid-toned.
+	 *
+	 * Despite its name this is not only about the bars. Each area samples its own part of the background:
+	 * - Top menu bar: grCol.menuText*
+	 * - Lower bar: grCol.lowerBar*, grCol.transportIcon*, `this.osuLowerBar` (text cushions, see drawLowerBar())
+	 * - Waveform: grCol.waveformBarFillFront, `this.osuWaveform`
+	 * - Details: grCol.detailsText, grCol.timeline*, grCol.lightBgDetails
+	 * - Biography: bio.ui.col.*
+	 * - Library: lib.ui.col.* (while it is shown; uses the same sample as Biography)
+	 *
+	 * Also rebuilds the cached grid logos, Biography stub images and buttons when their colors have changed.
+	 * @param {GdiBitmap} bgImg - The composed full-window osu! background image.
+	 */
+	adaptOsuBarColors(bgImg) {
+		if (!bgImg || !grSet.styleCoverBgOsu) return;
+		bgImg = this._getCoverBgSample(bgImg);
+		const w = bgImg.Width;
+		const h = bgImg.Height;
+		if (w < 4 || h < 4) return;
+
+		const prevMenuText = grCol.menuTextNormal;
+		const prevTransport = grCol.transportIconNormal;
+
+		const pickDarkForZone = (stats, currentCol) => {
+			if (!stats) return null;
+			if (stats.mean >= 0.54) return true;
+			if (stats.mean <= 0.44) return false;
+			// * Mid-tone zone: keep current polarity only if contrast is already comfortable; otherwise pick stronger side
+			const curL = currentCol !== undefined ? this.colorLuma(currentCol) : 0.5;
+			if (Math.abs(curL - stats.mean) >= 0.36) return null;
+			return stats.mean >= 0.49;
+		};
+
+		const sy = grm.ui.wh > 0 ? h / grm.ui.wh : 1;
+		const topH = Math.max(8, Math.round((grm.ui.topMenuHeight || 40) * sy));
+		const topStats = this.sampleRegionLuma(bgImg, 0, 0, w, topH);
+		const topDark = topStats ? topStats.mean >= 0.52 : pickDarkForZone(topStats, grCol.menuTextNormal);
+		if (topDark === true) {
+			grCol.menuTextNormal = RGB(20, 20, 20);
+			grCol.menuTextHovered = RGB(0, 0, 0);
+			grCol.menuTextDown = RGB(0, 0, 0);
+		} else if (topDark === false) {
+			grCol.menuTextNormal = RGB(246, 246, 246);
+			grCol.menuTextHovered = RGB(255, 255, 255);
+			grCol.menuTextDown = RGB(255, 255, 255);
+		}
+
+		// * Lower bar: sample center (transport icons + waveform), left (Now Playing text), and right (time) independently
+		const botH = Math.max(16, Math.round((grm.ui.lowerBarHeight || 120) * sy));
+		const botY = Math.max(0, h - botH);
+		const textZoneH = Math.max(12, Math.round(botH * 0.62));
+		const botStats = this.sampleRegionLuma(bgImg, 0, botY, w, botH);
+		const botDark = pickDarkForZone(botStats, grCol.lowerBarArtist);
+
+		const makeZoneInk = (rx, rw, fallbackDark) => {
+			const st = this.sampleRegionLuma(bgImg, rx, botY, rw, textZoneH);
+			const isDarkInk = st ? (st.mean >= 0.50) : !!fallbackDark;
+			const spread = st ? Math.max(0, st.p85 - st.p15) : 0;
+			const clash = st ? (isDarkInk ? st.p15 < 0.58 : st.p85 > 0.42) : false;
+			const tightOutline = spread > 0.24 || clash;
+			const cushionAlpha = tightOutline ? Clamp(Math.round(135 + spread * 140), 140, 210) : 95;
+			return {
+				primary: isDarkInk ? RGB(18, 18, 18) : RGB(252, 252, 252),
+				secondary: isDarkInk ? RGB(34, 34, 34) : RGB(230, 230, 230),
+				cushion: isDarkInk ? RGBA(255, 255, 255, cushionAlpha) : RGBA(0, 0, 0, cushionAlpha),
+				tightOutline
+			};
+		};
+		this.osuLowerBar = {
+			left: makeZoneInk(0, Math.max(40, Math.round(w * 0.44)), botDark),
+			right: makeZoneInk(Math.round(w * 0.66), Math.max(40, w - Math.round(w * 0.66)), botDark)
+		};
+
+		grCol.lowerBarArtist = this.osuLowerBar.left.primary;
+		grCol.lowerBarTitle = this.osuLowerBar.left.secondary;
+		grCol.lowerBarTime = this.osuLowerBar.right.primary;
+		grCol.lowerBarLength = this.osuLowerBar.right.secondary;
+
+		if (botDark === true) {
+			grCol.transportIconNormal = RGB(24, 24, 24);
+			grCol.transportIconHovered = RGB(0, 0, 0);
+		} else if (botDark === false) {
+			grCol.transportIconNormal = RGB(244, 244, 244);
+			grCol.transportIconHovered = RGB(255, 255, 255);
+		}
+
+		// * Waveform strip: sample the exact bottom waveform band independently so pills never blend into mid/dark covers
+		const waveH = Math.max(10, Math.round((grm.ui.seekbarHeight || SCALE(38)) * sy));
+		const waveY = Math.max(0, h - waveH - Math.round(SCALE(28) * sy));
+		const waveStats = this.sampleRegionLuma(bgImg, 0, waveY, w, waveH);
+		const waveDarkInk = waveStats ? (waveStats.mean >= 0.52) : (botDark === true);
+		const accent = grm.button && grm.button._getCoverAccentColor ? grm.button._getCoverAccentColor() : grCol.primary;
+		if (waveDarkInk) {
+			let wf = accent !== undefined ? ShadeColor(accent, 74) : RGB(24, 24, 24);
+			if (this.colorLuma(wf) > 0.22) wf = RGB(22, 22, 22);
+			grCol.waveformBarFillFront = wf;
+			this.osuWaveform = { darkInk: true, shadow: RGBA(255, 255, 255, 130) };
+		} else {
+			let wf = accent !== undefined ? TintColor(accent, 82) : RGB(246, 246, 246);
+			if (this.colorLuma(wf) < 0.86) wf = RGB(246, 246, 246);
+			grCol.waveformBarFillFront = wf;
+			this.osuWaveform = { darkInk: false, shadow: RGBA(0, 0, 0, 160) };
+		}
+
+		// * Details & Biography panel typography: adapt directly against the actual mid-region osu! backdrop pixels
+		const midY = topH;
+		const midH = Math.max(16, botY - topH);
+		const detStats = this.sampleRegionLuma(bgImg, 0, midY, Math.max(40, Math.round(w * 0.46)), midH);
+		const detDarkInk = detStats ? (detStats.mean >= 0.50) : (botDark === true);
+		const prevLightBgDetails = grCol.lightBgDetails;
+		grCol.lightBgDetails = detDarkInk;
+		if (detDarkInk) {
+			grCol.detailsText = RGB(20, 20, 20);
+			grCol.timelineAdded = RGBA(0, 0, 0, 42);
+			grCol.timelinePlayed = RGBA(0, 0, 0, 148);
+			grCol.timelineUnplayed = RGBA(0, 0, 0, 70);
+			if (grm.details) grm.details.timelinePlayCol = RGBA(255, 255, 255, 215);
+		} else {
+			grCol.detailsText = RGB(246, 246, 246);
+			grCol.timelineAdded = RGBA(255, 255, 255, 48);
+			grCol.timelinePlayed = RGBA(255, 255, 255, 178);
+			grCol.timelineUnplayed = RGBA(255, 255, 255, 86);
+			if (grm.details) grm.details.timelinePlayCol = RGBA(0, 0, 0, 200);
+		}
+		if (prevLightBgDetails !== grCol.lightBgDetails && grm.details && typeof grm.details.updateGridLogos === 'function') {
+			try { grm.details.updateGridLogos(); } catch (e) {}
+		}
+
+		const bioStats = this.sampleRegionLuma(bgImg, Math.round(w * 0.46), midY, Math.max(40, w - Math.round(w * 0.46)), midH);
+		const bioDarkInk = bioStats ? (bioStats.mean >= 0.50) : detDarkInk;
+		if (typeof bio !== 'undefined' && bio && bio.ui && bio.ui.col) {
+			if (bioDarkInk) {
+				let hl = accent !== undefined ? ShadeColor(accent, 68) : RGB(14, 14, 14);
+				if (this.colorLuma(hl) > 0.24) hl = RGB(14, 14, 14);
+				bio.ui.col.text = RGB(22, 22, 22);
+				bio.ui.col.summary = RGB(36, 36, 36);
+				bio.ui.col.headingText = RGB(16, 16, 16);
+				bio.ui.col.headBtn = RGB(22, 22, 22);
+				bio.ui.col.source = RGB(32, 32, 32);
+				bio.ui.col.accent = hl;
+				bio.ui.col.bottomLine = RGBA(0, 0, 0, 56);
+				bio.ui.col.centerLine = RGBA(0, 0, 0, 56);
+				bio.ui.col.sectionLine = RGBA(0, 0, 0, 48);
+				bio.ui.col.lyricsNormal = RGBA(26, 26, 26, 205);
+				bio.ui.col.lyricsHighlight = hl;
+				bio.ui.col.lyricsShadow = RGBA(255, 255, 255, 175);
+				bio.ui.col.noPhotoStubText = RGBA(24, 24, 24, 115);
+			} else {
+				let hl = accent !== undefined ? TintColor(accent, 78) : RGB(255, 255, 255);
+				if (this.colorLuma(hl) < 0.78) hl = RGB(255, 255, 255);
+				bio.ui.col.text = RGB(242, 242, 242);
+				bio.ui.col.summary = RGB(224, 224, 224);
+				bio.ui.col.headingText = RGB(250, 250, 250);
+				bio.ui.col.headBtn = RGB(242, 242, 242);
+				bio.ui.col.source = RGB(230, 230, 230);
+				bio.ui.col.accent = hl;
+				bio.ui.col.bottomLine = RGBA(255, 255, 255, 68);
+				bio.ui.col.centerLine = RGBA(255, 255, 255, 68);
+				bio.ui.col.sectionLine = RGBA(255, 255, 255, 56);
+				bio.ui.col.lyricsNormal = RGBA(238, 238, 238, 200);
+				bio.ui.col.lyricsHighlight = hl;
+				bio.ui.col.lyricsShadow = RGBA(0, 0, 0, 195);
+				bio.ui.col.noPhotoStubText = RGBA(255, 255, 255, 125);
+			}
+			if (this._lastBioDarkInk !== bioDarkInk) {
+				this._lastBioDarkInk = bioDarkInk;
+				if (bio.img && typeof bio.img.createImages === 'function') {
+					try { bio.img.createImages(); } catch (e) {}
+				}
+			}
+		}
+
+		if (typeof lib !== 'undefined' && lib && lib.ui && lib.ui.col && grm.ui.displayLibrary) {
+			if (bioDarkInk) {
+				lib.ui.col.text = RGB(22, 22, 22);
+				lib.ui.col.txt = lib.ui.col.text;
+				lib.ui.col.text_h = RGB(0, 0, 0);
+				lib.ui.col.txt_h = lib.ui.col.text_h;
+				lib.ui.col.txt_box = RGB(45, 45, 45);
+				lib.ui.col.count = lib.ui.col.text;
+				lib.ui.col.search = lib.ui.col.txt_box;
+				lib.ui.col.line = RGBA(0, 0, 0, 56);
+				lib.ui.col.s_line = lib.ui.col.line;
+			} else {
+				lib.ui.col.text = RGB(242, 242, 242);
+				lib.ui.col.txt = lib.ui.col.text;
+				lib.ui.col.text_h = RGB(255, 255, 255);
+				lib.ui.col.txt_h = lib.ui.col.text_h;
+				lib.ui.col.txt_box = RGB(215, 215, 215);
+				lib.ui.col.count = lib.ui.col.text;
+				lib.ui.col.search = lib.ui.col.txt_box;
+				lib.ui.col.line = RGBA(255, 255, 255, 68);
+				lib.ui.col.s_line = lib.ui.col.line;
+			}
+		}
+
+		// * Keep cached top menu & transport button bitmaps in sync whenever bar polarity flips
+		if (!this._inAdaptButtons &&
+			(grCol.menuTextNormal !== prevMenuText || grCol.transportIconNormal !== prevTransport) &&
+			grm.ui.ww > 0 && grm.ui.wh > 0 && grm.button && grm.button.btn && Object.keys(grm.button.btn).length) {
+			this._inAdaptButtons = true;
+			try {
+				grm.button.createButtons(grm.ui.ww, grm.ui.wh, true, false);
+				grm.button.initButtonState();
+			} finally {
+				this._inAdaptButtons = false;
+			}
+		}
+	}
+
+	/**
+	 * Gets the veil color for the osu!-style background: a soft pastel of the cover's accent instead of the theme's grey,
+	 * light on bright covers / light themes and deep on dark covers / dark themes so text stays readable.
+	 * @param {GdiBitmap} [srcImage] - Optional source cover to measure actual cover brightness.
+	 * @param {number} [sx] - Optional crop X.
+	 * @param {number} [sy] - Optional crop Y.
+	 * @param {number} [sw] - Optional crop width.
+	 * @param {number} [sh] - Optional crop height.
+	 * @returns {number} The veil color.
+	 */
+	getCoverVeilColor(srcImage = null, sx = 0, sy = 0, sw = 0, sh = 0) {
+		let accent = grCol.bg;
+		try {
+			if (grm.button && grm.button._getCoverAccentColor) accent = grm.button._getCoverAccentColor();
+		} catch (e) { accent = grCol.bg; }
+		// * On bright covers, use a clean light pastel veil instead of muddying a white cover with a translucent dark grey veil
+		if (srcImage && sw > 0 && sh > 0) {
+			const stats = this.sampleRegionLuma(srcImage, sx, sy, sw, sh);
+			if (stats) {
+				return stats.mean >= 0.56 ? TintColor(accent, 76) : ShadeColor(accent, 74);
+			}
+		}
+		// * Decide by the text color drawn on top, not by the theme background: dark text needs a light veil and vice versa
+		const textLum = Color.LUM(grCol.lowerBarArtist !== undefined ? grCol.lowerBarArtist : grCol.bg);
+		return textLum < 0.25 ? TintColor(accent, 72) : ShadeColor(accent, 74);
+	}
+
+	/**
+	 * Gets a backing color that keeps the given text readable: a light tint of the base for dark text,
+	 * a deep shade of it for light text. Used by the osu!-style cards and capsules.
+	 * @param {number} textColor - The text color drawn on top.
+	 * @param {number} baseColor - The hue to tint or shade.
+	 * @returns {number} The backing color.
+	 */
+	veilForText(textColor, baseColor) {
+		return Color.LUM(textColor) < 0.25 ? TintColor(baseColor, 72) : ShadeColor(baseColor, 74);
+	}
+
+	/**
+	 * Whether the text has enough contrast against the background (luminance difference).
+	 * @param {number} textColor - The text color.
+	 * @param {number} bgColor - The background color.
+	 * @returns {boolean}
+	 */
+	hasTextContrast(textColor, bgColor) {
+		return Math.abs(Color.LUM(textColor) - Color.LUM(bgColor)) > 0.3;
+	}
+
+	/**
+	 * Composes the osu!-style background: keeps a single full-window sharp bitmap and stores only the small
+	 * quarter/half-res masked frost layer on `this.coverBgParts`, avoiding a duplicate full-window bitmap & VRAM texture.
+	 * @param {{top: number, lower: number, panelX: number, panel: boolean}} layout - The text areas.
+	 * @returns {GdiBitmap|null} The base full-window sharp image (the same bitmap as `this.coverBgParts.sharp`).
+	 */
+	composeCoverBg(layout) {
+		const parts = this.coverBgParts;
+		if (!parts) return null;
+		this.coverBgRev = (this.coverBgRev || 0) + 1;
+		const { w, h, sharp, frost } = parts;
+		const { lower, panelX, panel } = layout;
+
+		parts.frostLayer = null;
+		parts.frostAlpha = 0;
+		if (parts.flat && typeof parts.flat.Dispose === 'function') parts.flat.Dispose();
+		parts.flat = null;
+		if (parts.sample && typeof parts.sample.Dispose === 'function') parts.sample.Dispose();
+		parts.sample = null;
+
+		if (grSet.styleCoverBgOsuFrost > 0 && frost) {
+			const frostRatio = Clamp(grSet.styleCoverBgOsuFrost / 225, 0, 1);
+			// * Mask the blurred frost layer at its own low resolution (~4-16x less RAM & VRAM than a full-window copy)
+			const fw = frost.Width;
+			const fh = frost.Height;
+			const sx = fw / w;
+			const sy = fh / h;
+
+			const layer = gdi.CreateImage(fw, fh);
+			let g = layer.GetGraphics();
+			g.DrawImage(frost, 0, 0, fw, fh, 0, 0, fw, fh);
+			layer.ReleaseGraphics(g);
+
+			// * Mask: white hides, black shows. Scale vertical reach & blend opacity with frost strength so
+			// * "Thin" / "Very thin" / "Thinnest" stay genuinely light and compact behind the controls/waveform.
+			const mask = gdi.CreateImage(fw, fh);
+			g = mask.GetGraphics();
+			g.FillSolidRect(0, 0, fw, fh, 0xffffffff);
+			const black = 0xff000000;
+			const rampV = Math.max(2, Math.round(SCALE(Math.round(20 + 56 * frostRatio)) * sy));
+			const rampH = Math.max(2, Math.round(SCALE(220) * sx));
+			const lowerH = Math.min(lower, SCALE(Math.round(62 + 54 * frostRatio)));
+			const lowerF = Math.max(0, Math.round(lowerH * sy));
+			const panelXF = Math.round(panelX * sx);
+			// * Lower bar fades up using exact integer smoothstep rows (avoids GDI+ FillGradRect 1px wraparound seam)
+			if (lowerF > 0) g.FillSolidRect(0, fh - lowerF, fw, lowerF, black);
+			const rampTop = Math.max(0, fh - lowerF - rampV);
+			const rampRows = (fh - lowerF) - rampTop;
+			for (let k = 0; k < rampRows; k++) {
+				const t = k / rampRows;
+				const s = t * t * (3 - 2 * t);
+				const a = Math.round(255 * s);
+				if (a > 0) g.FillSolidRect(0, rampTop + k, fw, 1, RGBA(0, 0, 0, a));
+			}
+			// * Active panel, fading in from the left
+			if (panel) {
+				if (panelXF > 0) {
+					const pxStart = Math.max(0, panelXF - rampH);
+					const pxCols = panelXF - pxStart;
+					for (let k = 0; k < pxCols; k++) {
+						const t = k / pxCols;
+						const s = t * t * (3 - 2 * t);
+						const a = Math.round(255 * s);
+						if (a > 0) g.FillSolidRect(pxStart + k, 0, 1, fh, RGBA(0, 0, 0, a));
+					}
+				}
+				g.FillSolidRect(panelXF, 0, fw - panelXF, fh, black);
+			}
+			mask.ReleaseGraphics(g);
+			layer.ApplyMask(mask);
+
+			parts.frostLayer = layer;
+			parts.frostAlpha = Clamp(Math.round(45 + 210 * frostRatio), 0, 255);
+
+			// * GDI+ needs ~45 ms to upscale the frost layer over a 2880x1620 window, on every full repaint.
+			// * Draw it once into a window-size copy instead. Direct2D does this on the GPU and saves the memory.
+			if (!D2D && parts.frostAlpha > 0) {
+				parts.flat = gdi.CreateImage(w, h);
+				g = parts.flat.GetGraphics();
+				g.DrawImage(sharp, 0, 0, w, h, 0, 0, sharp.Width, sharp.Height);
+				g.SetInterpolationMode(InterpolationMode.HighQualityBilinear);
+				g.DrawImage(layer, -2, -2, w + 4, h + 4, 0, 0, fw, fh, 0, parts.frostAlpha);
+				parts.flat.ReleaseGraphics(g);
+			}
+		}
+
+		return sharp;
+	}
+
+	/**
 	 * Formats the image with alpha and adaptive blur.
 	 * Uses progressive downscale-blur-upscale for expensive high-res operations.
 	 * @param {GdiBitmap} image - The source album art image.
@@ -170,6 +1045,7 @@ class ColorStyles {
 	 */
 	_formatStyleBlendImage(image, imageW, imageH, imageLuminance, imageSaturation = null) {
 		if (!image || !imageW || !imageH) return image;
+		if (grSet.styleCoverBgOsu && grSet.layout === 'default') return this._formatCoverBgImage(image, imageW, imageH); // * osu! mode uses its own cover background
 
 		let tempImg;
 		const currentBgLuminance = Color.LUM(grCol.bg);
@@ -178,31 +1054,42 @@ class ColorStyles {
 		const blur = this.getStyleBlendImageBlur(imageLuminance, currentBgLuminance, alpha, imageSaturation);
 
 		try {
+			// * LOW-RES BLUR * //
+			// A heavy blur (radius 100-220) removes all fine detail, so the image is drawn
+			// directly at reduced resolution, blurred there with a proportionally smaller radius,
+			// then upscaled. Visually equivalent, but StackBlur work drops by ~1/scaleFactor^2.
+			const scaleFactor = blur >= 40 ? 0.25 : 0.5;
+			const scaledW = Math.max(1, Math.round(imageW * scaleFactor));
+			const scaledH = Math.max(1, Math.round(imageH * scaleFactor));
+			const scaledBlur = Math.max(1, Math.round(blur * scaleFactor));
+
+			const profile = grm.debug.showDebugTiming || grCfg.settings.showDebugPerformanceOverlay;
+
+			grm.debug.setDebugProfile(profile, 'create', 'blend -> downscale');
+			const smallImg = gdi.CreateImage(scaledW, scaledH);
+			const g = smallImg.GetGraphics();
+			g.DrawImage(image, 0, 0, scaledW, scaledH, 0, 0, image.Width, image.Height, 0, alpha);
+			smallImg.ReleaseGraphics(g);
+			grm.debug.setDebugProfile(false, 'print', 'blend -> downscale');
+
+			grm.debug.setDebugProfile(profile, 'create', 'blend -> blur');
+			smallImg.StackBlur(scaledBlur);
+			grm.debug.setDebugProfile(false, 'print', 'blend -> blur');
+
+			grm.debug.setDebugProfile(profile, 'create', 'blend -> upscale');
+			// Resize() measured ~159 ms at 2000x1124; a plain DrawImage with low-quality (bilinear)
+			// interpolation is much cheaper and indistinguishable on an already heavily blurred image.
+			// Drawn slightly oversized to hide GDI+'s half-pixel fade along the edges.
 			tempImg = gdi.CreateImage(imageW, imageH);
-			const g = tempImg.GetGraphics();
-			g.DrawImage(image, 0, 0, grm.ui.ww, grm.ui.wh, 0, 0, image.Width, image.Height, 0, alpha);
-			tempImg.ReleaseGraphics(g);
+			const ug = tempImg.GetGraphics();
+			ug.SetInterpolationMode(InterpolationMode.LowQuality);
+			ug.DrawImage(smallImg, -2, -2, imageW + 4, imageH + 4, 0, 0, scaledW, scaledH);
+			tempImg.ReleaseGraphics(ug);
+			if (smallImg && typeof smallImg.Dispose === 'function') smallImg.Dispose();
+			grm.debug.setDebugProfile(false, 'print', 'blend -> upscale');
 
-			// * PROGRESSIVE BLUR OPTIMIZATION * //
-			const pixelCount = imageW * imageH;
-			const isExpensive = blur > 200 && pixelCount > 3000000;
-
-			if (isExpensive) {
-				// Downscale, blur, then upscale for performance
-				const scaleFactor = Math.max(0.5, 1 - (blur - 200) / 400);
-				const scaledW = Math.round(imageW * scaleFactor);
-				const scaledH = Math.round(imageH * scaleFactor);
-				const scaledBlur = Math.round(blur * scaleFactor);
-				const smallImg = tempImg.Resize(scaledW, scaledH);
-
-				smallImg.StackBlur(scaledBlur);
-				tempImg = smallImg.Resize(imageW, imageH);
-
-				if (grCfg.settings.showDebugThemeLog) {
-					console.log(`_formatStyleBlendImage => Progressive blur: ${blur}px ${Unicode.RightArrow} downscale ${scaleFactor.toFixed(2)} ${Unicode.RightArrow} blur ${scaledBlur}px ${Unicode.RightArrow} upscale`);
-				}
-			} else {
-				tempImg.StackBlur(blur);
+			if (grCfg.settings.showDebugThemeLog) {
+				console.log(`_formatStyleBlendImage => Low-res blur: ${blur}px ${Unicode.RightArrow} scale ${scaleFactor} ${Unicode.RightArrow} blur ${scaledBlur}px ${Unicode.RightArrow} upscale`);
 			}
 		}
 		catch (e) {
@@ -364,8 +1251,14 @@ class ColorStyles {
 
 		grm.debug.setDebugProfile(grm.debug.showDebugTiming || grCfg.settings.showDebugPerformanceOverlay, 'create', 'setStyleBlend');
 
+		grm.debug.setDebugProfile(grm.debug.showDebugTiming || grCfg.settings.showDebugPerformanceOverlay, 'create', 'blend -> saturation');
 		grCol.imgSaturation = CalcImgSaturation(image, cache);
+		grm.debug.setDebugProfile(false, 'print', 'blend -> saturation');
+		const prevBlended = grCol.imgBlended;
 		grCol.imgBlended = this._formatStyleBlendImage(image, grm.ui.ww, grm.ui.wh, grCol.imgLuminance, grCol.imgSaturation);
+		if (prevBlended && prevBlended !== grCol.imgBlended && prevBlended !== image && typeof prevBlended.Dispose === 'function') {
+			prevBlended.Dispose();
+		}
 
 		grm.debug.setDebugProfile(false, 'print', 'setStyleBlend');
 	}

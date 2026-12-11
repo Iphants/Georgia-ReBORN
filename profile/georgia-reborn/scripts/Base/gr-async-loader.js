@@ -112,6 +112,8 @@ class FileLoader {
 			'base\\gr-color-chameleon.js',
 			'base\\gr-color-manager.js',
 			'base\\gr-color-themes.js',
+			'base\\gr-animeface.js',
+			'base\\gr-osu-crop.js',
 			'base\\gr-color-styles.js',
 			'base\\gr-details.js',
 			'base\\gr-display.js',

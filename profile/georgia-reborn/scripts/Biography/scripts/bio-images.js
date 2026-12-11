@@ -515,13 +515,14 @@ class BioImages {
 	}
 
 	createImages() {
-		const bg = this.isType('AnyBorShadow') || !bio.ui.blur.dark && !bio.ui.blur.light;
+		const isOsu = typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu();
+		const bg = !isOsu && (this.isType('AnyBorShadow') || !bio.ui.blur.dark && !bio.ui.blur.light);
 		const cc = StringFormat(1, 1);
 		const font1 = gdi.Font(grFont.fontDefault, 184, 1);
 		const font2 = gdi.Font(grFont.fontDefault, 80, 1);
 		const font3 = gdi.Font(grFont.fontDefault, 200, 1);
 		const font4 = gdi.Font(grFont.fontDefault, 90, 1);
-		const tcol = !bg ? bio.ui.col.text : bio.ui.col.noPhotoStubText;
+		const tcol = isOsu || bg ? bio.ui.col.noPhotoStubText : bio.ui.col.text;
 		const sz = 600;
 		for (let i = 0; i < 3; i++) {
 			this.stub.default[i] = $Bio.gr(sz, sz, true, g => {
@@ -557,7 +558,7 @@ class BioImages {
 			if (bioSet.showFilmStrip && this.get) this.getImgFallback();
 			return;
 		}
-		if (bio.ui.style.isBlur) {
+		if (bio.ui.style.isBlur && !(typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu())) {
 			const bImg = !this.themed ? this.blur : this.themed;
 			if (bImg) gr.DrawImage(bImg, bio.ui.x, bio.ui.y, bio.panel.w, bio.panel.h, 0, 0, bImg.Width, bImg.Height);
 		}

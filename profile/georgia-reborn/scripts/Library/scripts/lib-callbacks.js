@@ -326,7 +326,7 @@ class LibCallbacks {
 		lib.ui.draw(gr);
 		lib.lib.checkTree();
 
-		if (grSet.libraryBgImg && grm.bgImg.libraryBgImg) {
+		if (grSet.libraryBgImg && grm.bgImg.libraryBgImg && !(typeof grm !== 'undefined' && grm.ui && grm.ui.isCoverBgOsu())) {
 			grm.bgImg.drawBgImage(gr, grm.bgImg.libraryBgImg, grSet.libraryBgImgScale, this.x, this.y, this.w, this.h, grSet.libraryBgImgOpacity, false, 0, 0);
 		}
 
@@ -339,10 +339,16 @@ class LibCallbacks {
 		lib.find.draw(gr);
 		lib.ex.main.draw(gr);
 
+		const osuBg = grSet.styleBlend && grm.ui.isCoverBgOsu(); // * osu mode: cover + frost layer instead of the cover alone
+
 		if (libSet.albumArtFlowMode && lib.panel.imgView) {
 			gr.FillSolidRect(this.x, this.y, SCALE(20), this.h, lib.ui.col.bg); // Margin left and masking for horizontal flow mode
 			gr.FillSolidRect(this.x + this.w - SCALE(20), this.y, SCALE(20), this.h, lib.ui.col.bg); // Margin right and masking for horizontal flow mode
-			if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) {
+			if (osuBg) {
+				grm.ui.drawCoverBgArea(gr, this.x - this.w + SCALE(20), this.y, grm.ui.ww, grm.ui.wh);
+				grm.ui.drawCoverBgArea(gr, this.x + this.w - SCALE(20), this.y, grm.ui.ww, grm.ui.wh);
+			}
+			else if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) {
 				gr.DrawImage(grCol.imgBlended, this.x - this.w + SCALE(20), this.y, grm.ui.ww, grm.ui.wh, this.x - this.w + SCALE(20), this.y, grCol.imgBlended.Width, grCol.imgBlended.Height);
 				gr.DrawImage(grCol.imgBlended, this.x + this.w - SCALE(20), this.y, grm.ui.ww, grm.ui.wh, this.x + this.w - SCALE(20), this.y, grCol.imgBlended.Width, grCol.imgBlended.Height);
 			}
@@ -351,7 +357,11 @@ class LibCallbacks {
 		gr.FillSolidRect(this.x, 0, this.w, grm.ui.topMenuHeight, grCol.bg); // Hides top row that shouldn't be visible in album art mode
 		gr.FillSolidRect(this.x, this.y + this.h, this.w, this.h, grCol.bg); // Hides bottom row that shouldn't be visible in album art mode
 
-		if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) {
+		if (osuBg) {
+			grm.ui.drawCoverBgArea(gr, this.x, 0, grm.ui.ww, this.y);
+			grm.ui.drawCoverBgArea(gr, this.x, this.y + this.h, grm.ui.ww, grm.ui.wh);
+		}
+		else if (grSet.styleBlend && grm.ui.albumArt && grCol.imgBlended) {
 			gr.DrawImage(grCol.imgBlended, this.x, this.y - this.h - grm.ui.topMenuHeight - grm.ui.lowerBarHeight, grm.ui.ww, grm.ui.wh, this.x, this.y - this.h - grm.ui.topMenuHeight - grm.ui.lowerBarHeight, grCol.imgBlended.Width, grCol.imgBlended.Height);
 			gr.DrawImage(grCol.imgBlended, this.x, this.y + this.h, grm.ui.ww, grm.ui.wh, this.x, this.y + this.h, grCol.imgBlended.Width, grCol.imgBlended.Height);
 		}

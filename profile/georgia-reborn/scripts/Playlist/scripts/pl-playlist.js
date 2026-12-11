@@ -449,6 +449,7 @@ class Playlist extends BaseList {
 		this.playlist_items_array = plman.GetPlaylistItems(this.cur_playlist_idx).Convert();
 
 		// * Clear contents
+		PlaylistHeader.clear_osu_cards(false);
 		this.cnt.rows = [];
 		this.cnt.sub_items = [];
 		this.batch_processor.batchAlbumDirCache = null;
@@ -477,6 +478,7 @@ class Playlist extends BaseList {
 		PlaylistHeader.grouping_handler.set_active_playlist(plman.GetPlaylistName(this.cur_playlist_idx));
 		this.cnt.sub_items = this.batch_processor.processHeaderBatches(this.cnt.rows, 0, true);
 		this.header_artwork.getHeaderArtwork(this.cnt.sub_items.slice(0, 10)); // Preload first 10 artworks
+		PlaylistThumbPrefetcher.start(); // Build missing disk thumbnails for this playlist in the background
 		grm.debug.traceListPerformance && console.log(`Headers initialized in ${profiler_part.Time}ms`);
 
 		// * Initialize states
